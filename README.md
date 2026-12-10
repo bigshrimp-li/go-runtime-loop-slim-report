@@ -1,4 +1,5 @@
 # Go Runtime Loop 架构重构报告（方案 B2）
 
-- **5 大常用 Case 新旧流程与双版本真机日志对照（推荐优先阅读）**：[https://bigshrimp-li.github.io/go-runtime-loop-slim-report/cases.html](https://bigshrimp-li.github.io/go-runtime-loop-slim-report/cases.html)
-- **完整重构总览、66→33 包明细、核心代码导读与全量验证报告**：[https://bigshrimp-li.github.io/go-runtime-loop-slim-report/](https://bigshrimp-li.github.io/go-runtime-loop-slim-report/)
+- **领域概念、内外双循环与 6 大 Case 泳道数据流图谱（推荐首选）**：[https://bigshrimp-li.github.io/go-runtime-loop-slim-report/architecture-loop.html](https://bigshrimp-li.github.io/go-runtime-loop-slim-report/architecture-loop.html)
+- **5 大常用 Case 新旧原始日志并排对照**：[https://bigshrimp-li.github.io/go-runtime-loop-slim-report/cases.html](https://bigshrimp-li.github.io/go-runtime-loop-slim-report/cases.html)
+- **完整重构总览、66→33 包明细、核心源码导读与验证报告**：[https://bigshrimp-li.github.io/go-runtime-loop-slim-report/](https://bigshrimp-li.github.io/go-runtime-loop-slim-report/)

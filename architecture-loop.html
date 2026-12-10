@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Runtime Loop 领域概念、内外双循环部件与 6 大 Case 数据流对照</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif);
+    font-size: 13px; line-height: 1.55;
+    color: var(--foreground, #0f172a);
+    -webkit-font-smoothing: antialiased;
+  }
+  .dl-app { max-width: 1280px; margin: 0 auto; display: grid; gap: 12px; }
+
+  /* Top Tabs */
+  .dl-nav {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 14px; background: var(--card, #ffffff);
+    border: 1px solid var(--border, #dbe3ec); border-radius: var(--radius, 10px);
+  }
+  .dl-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
+  .dl-tab {
+    appearance: none; border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f1f5f9); color: var(--muted-foreground, #475569);
+    padding: 5px 10px; border-radius: 999px; font: 600 12px/1.25 var(--font-sans, sans-serif);
+    cursor: pointer; transition: all .15s;
+  }
+  .dl-tab:hover { border-color: var(--primary, #0f766e); color: var(--foreground, #0f172a); }
+  .dl-tab.active {
+    background: var(--primary, #0f766e); border-color: var(--primary, #0f766e);
+    color: var(--primary-foreground, #ffffff);
+  }
+  .dl-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font: 600 11px var(--font-mono, monospace);
+    border: 1px solid var(--success, #059669); background: rgba(16,185,129,0.12); color: var(--success, #059669);
+  }
+
+  /* Card */
+  .card {
+    background: var(--card, #ffffff); border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px); padding: 14px 16px; display: grid; gap: 10px; min-width: 0;
+  }
+  .card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .card h2 { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--foreground, #0f172a); }
+  .sub { font-size: 12px; color: var(--muted-foreground, #475569); }
+
+  /* Domain Concept Grid */
+  .concept-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+  .c-box {
+    padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f8fafc); display: grid; gap: 4px;
+  }
+  .c-box.inner-accent { border-left: 3px solid var(--info, #0284c7); }
+  .c-box.outer-accent { border-left: 3px solid var(--warning, #d97706); }
+  .c-box.store-accent { border-left: 3px solid var(--success, #059669); }
+  .c-title { font-weight: 700; font-size: 12.5px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .c-body { font-size: 11.8px; color: var(--muted-foreground, #475569); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px;
+    padding: 1px 4px; border-radius: 4px; background: var(--secondary, #e2e8f0);
+    color: var(--foreground, #0f172a); overflow-wrap: anywhere;
+  }
+
+  /* Pills for loop types */
+  .ltag {
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 700; white-space: nowrap;
+  }
+  .ltag-inner { background: rgba(2,132,199,0.14); color: var(--info, #0284c7); }
+  .ltag-tx { background: rgba(16,185,129,0.14); color: var(--success, #059669); }
+  .ltag-outer { background: rgba(217,119,6,0.15); color: var(--warning, #b45309); }
+
+  /* SVG Box */
+  .svg-box {
+    width: 100%; overflow-x: auto; border: 1px solid var(--border, #dbe3ec);
+    border-radius: 8px; background: var(--secondary, #f8fafc); padding: 8px;
+  }
+  .svg-box svg { display: block; width: 100%; height: auto; min-width: 640px; }
+  .step-g { cursor: pointer; transition: opacity .15s; }
+  .step-g:hover rect.step-pill { stroke-width: 2.2; }
+  .step-g.selected rect.step-pill { stroke-width: 2.5; filter: drop-shadow(0 0 4px rgba(15,118,110,0.45)); }
+
+  /* Tables */
+  .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border, #dbe3ec); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.8px; table-layout: fixed; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--border, #e2e8f0); text-align: left; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+  tr:last-child td { border-bottom: none; }
+  th { background: var(--secondary, #f1f5f9); color: var(--muted-foreground, #475569); font-weight: 600; }
+  tr.step-row { cursor: pointer; transition: background .12s; }
+  tr.step-row:hover { background: var(--secondary, #f8fafc); }
+  tr.step-row.selected { background: var(--accent-surface, rgba(15,118,110,0.12)); outline: 1.5px solid var(--primary, #0f766e); }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 999px; font-weight: 800; font-size: 11px;
+    background: var(--primary, #0f766e); color: var(--primary-foreground, #ffffff); margin-right: 4px;
+  }
+  .log-cell {
+    font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px;
+    white-space: pre-wrap; color: var(--foreground, #0f172a);
+  }
+
+  /* Metrics strip */
+  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+  .stat-tile {
+    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f8fafc); display: grid; gap: 2px; min-width: 0;
+  }
+  .stat-lbl { font-size: 11px; color: var(--muted-foreground, #475569); font-weight: 600; }
+  .stat-val { font-family: var(--font-mono, monospace); font-size: 12px; font-weight: 700; overflow-wrap: anywhere; }
+  .stat-old { font-size: 10.5px; color: var(--muted-foreground, #64748b); text-decoration: line-through; font-weight: 400; margin-right: 4px; }
+  .stat-tag { font-size: 10.5px; font-weight: 700; color: var(--success, #059669); }
+
+  /* Raw SQLite details */
+  details.raw-box {
+    border: 1px solid var(--border, #dbe3ec); border-radius: 8px; padding: 8px 12px;
+    background: var(--secondary, #f8fafc);
+  }
+  details.raw-box summary { cursor: pointer; font-weight: 700; font-size: 12px; color: var(--primary, #0f766e); }
+  .raw-split { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 8px; margin-top: 8px; }
+  .raw-pre {
+    margin: 0; padding: 9px 10px; border-radius: 6px;
+    background: var(--code-background, #0f172a); color: var(--code-foreground, #e2e8f0);
+    font: 11px/1.48 var(--font-mono, monospace); overflow: auto; max-height: 240px; white-space: pre;
+    border: 1px solid var(--border, #334155);
+  }
+  .goal-strip {
+    padding: 8px 12px; border-radius: 8px; background: var(--secondary, #f8fafc);
+    border-left: 3px solid var(--primary, #0f766e); font-size: 12.2px;
+  }
+
+  @media (max-width: 800px) {
+    .raw-split { grid-template-columns: 1fr; }
+  }
+</style>
+<meta name="description" content="Go Runtime Loop 领域概念、内外两重循环组件梳理与 6 大常用 Case 泳道数据流图 + 真实双版本日志对照。">
+<style>
+  :root {
+    --background: #f6f8fb; --foreground: #0f172a; --muted-foreground: #475569;
+    --card: #ffffff; --secondary: #f1f5f9; --border: #dbe3ec;
+    --primary: #0f766e; --primary-foreground: #ffffff;
+    --accent-surface: rgba(15,118,110,0.10);
+    --info: #0284c7; --success: #059669;
+    --warning: #b45309; --warning-surface: rgba(217,119,6,0.12);
+    --destructive: #dc2626; --code-background: #0f172a; --code-foreground: #e2e8f0;
+    --radius: 12px;
+  }
+  html[data-theme="dark"] {
+    --background: #0b1220; --foreground: #e5edf8; --muted-foreground: #94a3b8;
+    --card: #111a2e; --secondary: #18233a; --border: #263552;
+    --primary: #2dd4bf; --primary-foreground: #042f2e;
+    --accent-surface: rgba(45,212,191,0.14);
+    --info: #38bdf8; --success: #34d399;
+    --warning: #fbbf24; --warning-surface: rgba(251,191,36,0.13);
+    --destructive: #f87171; --code-background: #070d19; --code-foreground: #e2e8f0;
+  }
+  body { background: var(--background); padding: 20px 18px 56px !important; transition: background .2s, color .2s; }
+  .pub-hero {
+    max-width: 1280px; margin: 0 auto 14px; padding: 18px 22px;
+    border-radius: var(--radius); border: 1px solid var(--border);
+    background: linear-gradient(135deg, var(--card) 0%, var(--secondary) 100%);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .pub-hero h1 { margin: 0; font-size: 20px; color: var(--foreground); }
+  .pub-hero p { margin: 4px 0 0; font-size: 13px; color: var(--muted-foreground); }
+  .pub-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .nav-link-btn {
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 13px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1px solid var(--primary); color: var(--primary); background: transparent;
+  }
+  .nav-link-btn:hover { background: var(--primary); color: var(--primary-foreground); }
+  .theme-btn {
+    appearance: none; border: 1px solid var(--border); background: var(--card); color: var(--foreground);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+</style>
+<script>
+  (function() {
+    const saved = localStorage.getItem('mg-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+  })();
+</script>
+</head>
+<body>
+<header class="pub-hero">
+  <div>
+    <h1>Go Runtime Loop · 领域概念、内外双循环与 6 大 Case 数据流图谱</h1>
+    <p>从旧双循环（Thread Actor / Effect Worker）映射到方案 B2（threadLoop / JobRunner），6 场景泳道图与真实双版本日志 1-to-1 联动</p>
+  </div>
+  <div class="pub-actions">
+    <a class="nav-link-btn" href="./index.html">总览与 66→33 包明细</a>
+    <a class="nav-link-btn" href="./cases.html">新旧原始日志并排对比</a>
+    <button class="theme-btn" id="themeToggleBtn" type="button">切换深色 / 浅色</button>
+  </div>
+</header>
+
+<div class="dl-app">
+  <nav class="dl-nav" aria-label="领域模型与双循环案例导航">
+    <div class="dl-tabs" id="dlTabs"></div>
+    <span class="dl-badge">内外双循环 · 真实双版本实跑</span>
+  </nav>
+  <div id="dlHost" style="display:grid;gap:12px;"></div>
+</div>
+
+<script>
+(() => {
+  const CASES = [{"id": "c1", "tab": "Case 1 · 流式对话与幂等", "title": "Case 1 · 普通流式对话 + 同键幂等与异载 409（最基础的一拍内外双循环）", "summary": "展示一次最常见聊天如何穿过「外入口 → 内循环单短事务 → 外循环模型流式 → 内循环终态落盘」，以及同键重试与异载冲突如何零副作用拦截。", "stats": [["建线程延迟", "33.4ms", "1.67ms", "快 20×"], ["首次 202 / 幂等重试", "31.53 / 13.27ms", "15.56 / 1.38ms", "重试快 9.6×"], ["Thread 提交数 (rev)", "12 (+ctrl 3)", "6 (+ctrl 0)", "−50%"], ["Actor inbox / records", "12 条 / 14 种", "0 条 / 2 种", "零 inbox"]], "steps": [{"n": 1, "from": 0, "to": 1, "loop": "inner", "label": "CmdSubmitInput(req-chat-001)", "flow": "httpapi → threadLoop", "payload": "直接解码请求并在事务外冻结附件/技能，送入 per-threadID channel tl.inbox", "log": "[t+102ms] POST /v1/threads/.../inputs -> 202 (15.56ms) requestId=req-chat-001", "diff": "旧版经 runtimeapi → rpcParams 二次 JSON → inbox: input.prepare + 10ms 轮询（31.53ms）"}, {"n": 2, "from": 1, "to": 2, "loop": "tx", "label": "Apply → Store.Commit(rev 1→2)", "flow": "State.Apply → store.Commit", "payload": "单短事务原子写 thread_state + message(user) + command_receipts + Job(model,ready) + Events[#3..#6]", "log": "[committed #3] input.accepted · [#4] message.created · [#5] run.started · [#6] turn.requested", "diff": "旧版需 input.prepare / submitInput / input.observed / input.finishCompleted / files.prepared 5 次提交"}, {"n": 3, "from": 0, "to": 2, "loop": "inner", "label": "同键同载(202) / 异载(409)", "flow": "httpapi → Engine.Do → CheckReceipt", "payload": "查 command_receipts(route_id,key)：同 payloadHash 立即复放原回执；异 payloadHash 返 IDEMPOTENCY_CONFLICT", "log": "同载重试 -> 202 (1.38ms, 复用 runId)；异载 -> 409 (2.79ms) IDEMPOTENCY_CONFLICT", "diff": "旧版同载重试还需发 input.observed 回 Actor 路由，耗时 13.27ms（新仅 1.38ms）"}, {"n": 4, "from": 1, "to": 3, "loop": "outer", "label": "JobRunner.Schedule(JobModel)", "flow": "threadLoop → JobRunner.runModelJob", "payload": "事务提交成功后异步派发；在事务外运行 ctxbuild.BuildTurnRequest 组装历史/工具，无需独立 context.prepare", "log": "effects: model[ready] -> ClaimJob(worker=model-worker, epoch=E1)", "diff": "旧版必须另起 context.prepare Effect + inbox: context.prepared 再做一次全量 LoadSnapshot"}, {"n": 5, "from": 3, "to": 1, "loop": "tx", "label": "CmdModelDispatched（先落盘再出网）", "flow": "JobRunner → Engine.Do → store.Commit", "payload": "安全红线：写 effects.state='dispatched' + effect_claims(process_epoch) + Turn.AdvertisedTools", "log": "[committed #7] model.dispatched · SQLite effects: model[dispatched]", "diff": "双方均守先落盘再出网，但新版省掉 model.timing ×2 两次无谓 SQLite 写事务"}, {"n": 6, "from": 3, "to": 4, "loop": "outer", "label": "HTTP Stream → LiveHub → WS", "flow": "model.Adapter ↔ Mock Model → LiveHub → httpapi(WS)", "payload": "事务外消费 SSE 流，thinking_delta / text_delta 经 LiveHub 内存直推 WS 客户端，不碰 SQLite", "log": "[live] stream.thinking_delta: \"分析 4 层目录结构...\"\n[live] stream.text_delta: \"核心由 thread、loop、store、ctxbuild 组成。\"", "diff": "与旧版实时帧契约 100% 等价，LiveHub 并入 internal/loop/live.go 消除 livebuffer 包装"}, {"n": 7, "from": 3, "to": 1, "loop": "inner", "label": "CmdModelCompleted → 终态提交", "flow": "JobRunner → Engine.Do → store.Commit(rev→6)", "payload": "单事务写终稿 message + History + ModelAttempt + JobFilesSettle(Replayable=true) + 终态事件", "log": "[committed #8] message.created · [#9] message.committed · [#10] run.completed\nSQLite 终态: rev=6, records={thread_state:1, message:2}, inbox=0", "diff": "旧版 ProjectEvents 事后 diff 产生重复 input.accepted ×2，终态 14 种 records / 12 条 inbox"}], "oldRaw": "routes.revision = 12 (+ @runtime-control rev=3)\ninbox (12 条): createThread -> input.prepare -> submitInput -> input.observed -> input.finishCompleted -> files.prepared -> context.prepared -> model.dispatch -> model.timing -> model.timing -> model.completed -> files.settled\nrecords (14 种 / 15 行):\n  message:2, conversation:1, engine_file_binding:1, engine_file_settlement:1\n  engine_history:1, engine_model_timing:1, engine_request:1, engine_usage:1\n  input:1, input_preparation:1, message_listing:1, run:1\n  thread:1, turn:1\neffects (4 个):\n  - context.prepare        [completed]\n  - input.finish           [completed]\n  - model.generate         [completed]\n  - files.settle           [completed]", "newRaw": "routes.revision = 6 (@runtime-control rev=0)\ninbox (0 条): []\nrecords (2 种 / 3 行):\n  message:2, thread_state:1\neffects (2 个):\n  - model                  [completed]\n  - files_settle           [completed]"}, {"id": "c2", "tab": "Case 2 · 自动压缩外循环", "title": "Case 2 · 上下文达 70% 阈值触发自动压缩（runInlineCompaction 外循环闭环）", "summary": "你点名关注的「压缩」外循环真实跑通！7 轮长对话在 20,000 token 窗口下触达 70% 阈值，新架构在 runModelJob 事务外内联执行摘要生成与检查点重建，单次将请求体从 18,271 字符压缩至 3,814 字符（−79.1%）。（注：此 Case 实跑还顺手抓出并修复了 ctxbuild/compaction.go 中 Item.Kind 命名 P1 缺陷！）", "stats": [["压缩后上下文体积", "12,774 → 7,397 chars", "18,271 → 3,814 chars", "单次 −79.1%"], ["注入 compaction XML", "type=compaction", "type=compaction", "检查点生效"], ["7 轮总 SQLite 提交", "68 次", "37 次", "−45.6%"], ["inbox / records 碎片", "68 条 / 20 种", "0 条 / 2 种", "行数 −80.5%"]], "steps": [{"n": 1, "from": 0, "to": 1, "loop": "inner", "label": "第 7 轮 CmdSubmitInput", "flow": "httpapi → threadLoop → store.Commit", "payload": "历史已累积 6 轮（12 条消息，18,271 字符）；内循环 1 次提交入库并派发 JobModel", "log": "[committed #51] input.accepted · [#52] message.created · [#53] run.started · [#54] turn.requested", "diff": "旧版每轮都走 input.prepare → submitInput → context.prepare → files.settle（前 6 轮已提交 50+ 次）"}, {"n": 2, "from": 3, "to": 3, "loop": "outer", "label": "ctxbuild 触达 70% 预算", "flow": "JobRunner.runModelJob → ctxbuild.BuildTurnRequest", "payload": "EstimatedTokens ≥ Available×0.70 → 调用 PrepareAutoCompaction + compaction.SelectCut 冻结切割点与摘要请求", "log": "built.NeedsCompaction=true, CompactionPlan.Checkpoint.Reason=\"auto\" (tools=[] 独立摘要请求)", "diff": "旧版在 context.prepare Effect 里发现超限，再发 inbox: compaction.autoRequested 回 Actor 排队"}, {"n": 3, "from": 3, "to": 1, "loop": "tx", "label": "CmdCompactionStarted", "flow": "runInlineCompaction → Engine.Do → store.Commit", "payload": "内循环短事务登记 checkpoint(status=summarizing) 与压缩 ModelAttempt，不阻塞其他线程", "log": "[committed #55] thread.status_changed (compaction.started · checkpoint summarizing)", "diff": "旧版需建独立 compaction.generate Effect + inbox: compaction.dispatch + compaction.timing"}, {"n": 4, "from": 3, "to": 4, "loop": "outer", "label": "外循环 LLM 摘要生成", "flow": "runInlineCompaction → model.Adapter.Generate(plan.Request)", "payload": "事务外调用模型（toolCount=0，含 7 段中文摘要模板），校验 ValidateCandidate + compaction.Adopt", "log": "Model Call #7: isCompaction=true, toolCount=0, msgCount=2, inputChars=18706 -> Adopted OK", "diff": "复用了原样未改的 internal/compaction 切点与 7 段结构校验红线算法"}, {"n": 5, "from": 3, "to": 1, "loop": "tx", "label": "CmdCompactionCompleted", "flow": "runInlineCompaction → Engine.Do → store.Commit", "payload": "内循环短事务把 Checkpoint 写入 conv.CompactionCheckpoints，摘要正文写入 state.CompactionBody[cpID]", "log": "[committed #56] thread.status_changed (compaction.completed · checkpoint persisted)", "diff": "旧版把压缩结果拆成 6 种独立 RecordKind（conversation_compaction/plan/summary/context_operation/...）"}, {"n": 6, "from": 3, "to": 4, "loop": "outer", "label": "重建紧凑上下文并派发主模型", "flow": "ctxbuild.BuildTurnRequest(rebuilt) → CmdModelDispatched → Model", "payload": "用新 Checkpoint 的 <system-reminder type=\"compaction\"> 替换早期历史，仅保留切割点后消息再发主推理", "log": "[committed #57] model.dispatched -> Model Call #8: hasCompactionXML=true, msgCount=4, totalChars=3814 (较 Call#6 −79.1%)\n[#58] message.created · [#59] message.committed · [#60] run.completed", "diff": "旧版压缩完还要再起一轮 context.prepare Effect 才能进入 model.generate；新版就在同一次 runModelJob 内无缝重建"}], "oldRaw": "7 轮总提交 routes.revision = 68，inbox = 68 条，effects = 30 个\n压缩相关 inbox: ['compaction.autoRequested', 'compaction.dispatch', 'compaction.timing', 'compaction.completed']\nModel Calls 轨迹: Call#4(12,774c) -> Call#5[compaction,tools=0](9,828c) -> Call#6[hasCompactionXML=true](7,397c)\nrecords (20 种 / 93 行):\n  message:14, engine_file_binding:7, engine_file_settlement:7, engine_history:7\n  engine_model_timing:7, engine_request:7, engine_usage:7, input:7\n  input_preparation:7, run:7, turn:7, conversation:1\n  conversation_compaction:1, conversation_compaction_plan:1, conversation_compaction_summary:1, conversation_context_operation:1\n  engine_compaction_attempt:1, engine_skill_summary:1, message_listing:1, thread:1", "newRaw": "7 轮总提交 routes.revision = 37，inbox = 0 条，effects = 14 个 (无独立 compaction Effect)\nModel Calls 轨迹: Call#6(18,271c) -> Call#7[compaction,tools=0](18,706c) -> Call#8[hasCompactionXML=true](3,814c, −79.1%)\nrecords (2 种 / 15 行):\n  message:14, thread_state:1\n压缩回合末尾事件:\n  #51 input.accepted\n  #52 message.created\n  #53 run.started\n  #54 turn.requested\n  #55 thread.status_changed\n  #56 thread.status_changed\n  #57 model.dispatched\n  #58 message.created\n  #59 message.committed\n  #60 run.completed"}, {"id": "c3", "tab": "Case 3 · 权限审批与本地 Diff", "title": "Case 3 · 写工具触发人工审批 Wait → 放行 → local 快照 Diff → 续轮回复", "summary": "展示外循环如何把控制权交还内循环挂起人工等待（审批前磁盘零改写），再经人工 HTTP 指令重新唤醒外循环执行本地工具并捕获前后文件快照。", "stats": [["审批前磁盘 notes.txt", "v1: old actor loop", "v1: old actor loop", "零提前写入"], ["Diff 前/后快照还原", "v1 → v2", "v1 → v2", "100% 精确"], ["Wait时 / 完结提交", "10 / 19 次", "6 / 12 次", "−37%"], ["inbox / records 碎片", "19 条 / 18 种", "0 条 / 2 种", "行数 −81%"]], "steps": [{"n": 1, "from": 3, "to": 1, "loop": "inner", "label": "Turn 1 返回 write(notes.txt)", "flow": "JobRunner(Model) → Engine.Do(CmdModelCompleted)", "payload": "State.Apply 经 CheckToolAllowed 放行，创建 Execution(status=prepared) 与 JobTool(prepare)", "log": "Model Turn 1 请求调用 write(path=\"notes.txt\", mode=\"overwrite\")；内循环派发 tool prepare 作业", "diff": "旧版经 model.completed → tool.prepare Effect → tool.prepared inbox（已提交 10 次）"}, {"n": 2, "from": 3, "to": 1, "loop": "tx", "label": "prepareTool 安全预检 → 挂起 Wait", "flow": "JobRunner(tool.Prepare) → Engine.Do(CmdToolPrepared) → store.Commit", "payload": "tool.Prepare 校验工作区路径安全后，内循环见 permissionMode=approve_all → 创建 Wait(permission)，不落盘文件", "log": "[committed #8] wait.created · dbAtWait: rev=6, records={thread_state:1, message:2}\n磁盘实测 notes.txt = \"v1: old actor loop\"（未改写！）", "diff": "旧版挂起态已散落 16 种 records (18 行)，公开事件仅输出匿名 thread.status_changed"}, {"n": 3, "from": 0, "to": 1, "loop": "tx", "label": "人工 POST :resolve(allow)", "flow": "httpapi → Engine.Do(CmdResolvePermission) → store.Commit", "payload": "单事务将 Wait=answered、Execution=ready，并写入新 JobTool(execute, Replayable=false)", "log": "POST /v1/waits/{id}:resolve(allow) -> 200 · [committed #9] wait.answered", "diff": "旧版需 wait_commands.go 编 rpcParams → inbox: resolvePermission"}, {"n": 4, "from": 3, "to": 4, "loop": "outer", "label": "先写 ToolDispatched → local 执行写盘", "flow": "JobRunner → CmdToolDispatched → workspacefiles + tool.Execute", "payload": "先落盘 dispatched+epoch，再在事务外抓写前快照(v1)、执行 write、抓写后快照(v2)", "log": "[committed #10] tool.started -> 磁盘 notes.txt 更新为 \"v2: typed thread loop\"", "diff": "移除 snapshot 隔离/分支/合并后，workspacefiles 仅保留精简 local 前后快照（−2,518 行）"}, {"n": 5, "from": 3, "to": 1, "loop": "tx", "label": "CmdToolCompleted → 直启 Turn 2", "flow": "JobRunner → Engine.Do → store.Commit", "payload": "记录工具结果 message + History，同时推进 Turn 2 并派发 JobModel（零中间 Effect）", "log": "[committed #11] tool.completed · [#12] turn.requested · [#13] model.dispatched", "diff": "旧版经 tool.timing → tool.completed → 再次起 context.prepare Effect → model.dispatch"}, {"n": 6, "from": 3, "to": 2, "loop": "outer", "label": "Turn 2 终稿 + files_settle 发布产物", "flow": "Model → CmdModelCompleted → runFilesSettleJob → /artifacts", "payload": "模型回复终稿，files_settle(Replayable=true) 发布 Run 前后快照产物", "log": "[committed #14..#16] message.committed · run.completed · answer=\"已更新 notes.txt 为 v2\"\nartifacts: ['notes.txt (modified)'] (before=\"v1: old actor loop\" / after=\"v2: typed thread loop\")", "diff": "总提交 12 vs 旧 19 次，records 2 种 5 行 vs 旧 18 种 27 行"}], "oldRaw": "dbAtWait: rev=10, 16 种 records\ndbFinal : rev=19, inbox=19 条, effects=8 个\nrecords (18 种 / 27 行):\n  message:5, engine_history:2, engine_model_timing:2, engine_request:2\n  engine_usage:2, turn:2, conversation:1, engine_file_binding:1\n  engine_file_settlement:1, engine_tool:1, execution:1, input:1\n  input_preparation:1, message_listing:1, run:1, thread:1\n  tool_admission:1, wait:1\n事件流:\n  #2 thread.created -> #3 input.accepted -> #4 run.started -> #5 thread.status_changed -> #6 message.committed -> #7 thread.status_changed -> #8 message.committed -> #9 message.committed -> #10 thread.status_changed -> #11 wait.answered -> #12 thread.status_changed -> #13 thread.status_changed -> #14 message.committed -> #15 thread.status_changed -> #16 thread.status_changed -> #17 message.committed -> #18 run.completed", "newRaw": "dbAtWait: rev=6, 2 种 records (thread_state:1, message:2)\ndbFinal : rev=12, inbox=0 条, effects=5 个\nrecords (2 种 / 5 行):\n  message:4, thread_state:1\n事件流:\n  #2 thread.created -> #3 input.accepted -> #4 message.created -> #5 run.started -> #6 turn.requested -> #7 model.dispatched -> #8 wait.created -> #9 wait.answered -> #10 tool.started -> #11 tool.completed -> #12 turn.requested -> #13 model.dispatched -> #14 message.created -> #15 message.committed -> #16 run.completed"}, {"id": "c4", "tab": "Case 4 · Steer 插话与 Stop", "title": "Case 4 · 运行中插话 Steer（next_turn）+ 在途模型流式 Stop（RunCancelling 保护）", "summary": "验证外循环正在流式生成时，内循环如何无锁串行接收用户的并发插话（不中断当前 Run）与停止指令（保护在途 dispatched 作业直到外部流确认取消）。", "stats": [["Steer 绑定同一 Run", "true", "true", "语义一致"], ["Steer 202 回执", "29.14ms", "17.08ms", "快 41%"], ["Stop 前 / 终态提交", "17 / 21 次", "7 / 10 次", "−52%"], ["终态 status / reason", "cancelled / user_stop", "cancelled / user_stop", "干净收敛"]], "steps": [{"n": 1, "from": 3, "to": 4, "loop": "outer", "label": "Turn 1 正在流式生成中", "flow": "JobRunner(model-worker) ↔ Mock Model", "payload": "Turn 1 已 dispatched 并开始向 WS 推送 \"第一轮分析中...\"，外循环协程持有 HTTP 流", "log": "[committed #3..#7] input.accepted .. model.dispatched (Turn 1 在途)", "diff": "旧版此时已走 9 条 inbox，含 2 条 model.timing 写事务"}, {"n": 2, "from": 0, "to": 1, "loop": "tx", "label": "并发插入 Steer (next_turn)", "flow": "httpapi → Engine.Do(CmdSubmitInput, delivery=next_turn)", "payload": "threadLoop 串行接收插话，不中断 Turn 1，仅将消息追入 run.PendingNextTurns 并在 1 次短事务落盘", "log": "POST /inputs(delivery=next_turn, \"请补充风险点\") -> 202 (17.08ms, sameRun=true)\n[committed #8] input.accepted · [#9] message.created", "diff": "旧版插话也走 input.prepare → submitInput → input.finishCompleted 3 跳（29.14ms）"}, {"n": 3, "from": 3, "to": 1, "loop": "inner", "label": "Turn 1 收尾自动吸收 Steer 进 Turn 2", "flow": "Model Turn 1 EOF → CmdModelCompleted → startTurn(Turn 2)", "payload": "applyModelCompleted 发现 PendingNextTurns 非空，不终结 Run，消费插话立即开启 Turn 2", "log": "[committed #11] message.committed · [#12] turn.requested · [#13] model.dispatched (Turn 2 prompt 含 \"请补充风险点\")", "diff": "旧版需先完成 input.finish 再重跑 context.prepare，Stop 前已累计 17 次提交（新仅 7 次）"}, {"n": 4, "from": 0, "to": 1, "loop": "tx", "label": "在途流式中收到 POST :stop", "flow": "httpapi → Engine.Do(CmdStopThread) → store.Commit", "payload": "Thermos P1 保护：见 hasDispatchedExternalJob(run)=true → 置 Run=RunCancelling，保留 JobDispatched 不提前抹除", "log": "POST /threads/...:stop -> 200 (status=paused_by_user) · [committed #14] thread.status_changed\ndbBeforeStop 存在活跃 claim: worker=model-worker, state=dispatched", "diff": "旧版另建 run.cancel 异步 Effect（再增加 4 次提交至 21 次）"}, {"n": 5, "from": 1, "to": 3, "loop": "outer", "label": "JobRunner.CancelRun 取消 HTTP 流", "flow": "threadLoop → JobRunner.CancelRun → cancel(ctx)", "payload": "主动取消 Turn 2 外部 HTTP 请求 ctx，流中断后回流 CmdModelCompleted(Cancelled=true)", "log": "model-worker 捕获 ctx.Canceled -> 回流内循环并置 JobModel=cancelled、释放 effect_claims", "diff": "直接内存 ctx 取消，无需额外的 run.cancel 持久化 Effect 队列"}, {"n": 6, "from": 1, "to": 2, "loop": "tx", "label": "收敛 Run=cancelled + files_settle", "flow": "State.Apply → store.Commit(rev=10)", "payload": "确认外部作业退出后，Run 正式由 RunCancelling 收敛为 cancelled(user_stop)", "log": "[committed #15] run.cancelled · Run: status=cancelled, endReason=user_stop\nSQLite 终态: rev=10, effects=[model:completed, model:cancelled, files_settle:completed], claims=[]", "diff": "总提交 10 vs 旧 21 次（−52%），inbox 0 vs 21 条"}], "oldRaw": "Stop 前 rev=17 -> 终态 rev=21, inbox=21 条\nEffects (8 个):\n  - context.prepare        [completed]\n  - input.finish           [completed]\n  - model.generate         [completed]\n  - input.finish           [completed]\n  - context.prepare        [completed]\n  - model.generate         [completed]\n  - run.cancel             [completed]\n  - files.settle           [completed]", "newRaw": "Stop 前 rev=7 (活跃 claim: [{'effectId': 'job_2dce15c1a8db', 'worker': 'model-worker', 'epoch': '14c8a619932c'}]) -> 终态 rev=10, inbox=0\nEffects (3 个):\n  - model                  [completed]\n  - model                  [cancelled]\n  - files_settle           [completed]\nClaims 终态: []"}, {"id": "c5", "tab": "Case 5 · SIGKILL 崩溃与防重放", "title": "Case 5 · 外部 MCP 执行中途 SIGKILL 崩溃恢复与 unknown 零重放红线", "summary": "展示最核心的分布式可靠性不变量：外循环在触达外部系统前先经内循环落盘 dispatched + process_epoch；硬杀重启后 Engine.Recover 强制标记 unknown、保留原 claim、严禁重放。", "stats": [["Mock MCP 调用总次数", "1 → 1 → 1", "1 → 1 → 1", "严格零重放"], ["重启后 Run / Exec", "failed / unknown", "failed / unknown", "红线等价"], ["SIGKILL 前提交", "12 次", "6 次", "−50%"], ["崩溃恢复新增提交", "+3 次 (barrier×2+rec)", "+1 次 (RecoverUnknown)", "单事务收敛"]], "steps": [{"n": 1, "from": 3, "to": 1, "loop": "tx", "label": "SAFETY: 先写 dispatched + epoch", "flow": "JobRunner.runToolJob → Engine.Do(CmdToolDispatched) → store.Commit", "payload": "runner.go:467：在任何外部网络请求前，先将 JobTool 标 dispatched 并在 effect_claims 写入当前进程 epoch", "log": "[committed #8] tool.started · SQLite effects: tool[dispatched]\neffect_claims: {'effectId': 'job_8ea03303ea73', 'worker': 'tool-worker', 'epoch': '64fd1c23aa55'}", "diff": "与旧版完全相同的写前持久化安全契约，但旧版此前已写 12 次提交与 16 种 records（新仅 6 次）"}, {"n": 2, "from": 3, "to": 4, "loop": "outer", "label": "外循环发起 MCP 调用并阻塞 → SIGKILL", "flow": "tool-worker → Mock MCP(tools/call ping) ☠ SIGKILL", "payload": "Mock MCP 收到第 1 次调用并挂起（模拟未知外部副作用窗口），此时向进程发真实 SIGKILL", "log": "Mock MCP calls = 1 -> kill -9 super-agent-runtime (内存 threadLoop 与 goroutine 瞬间消失)", "diff": "旧版与新版在同一危险窗口被硬杀"}, {"n": 3, "from": 2, "to": 3, "loop": "outer", "label": "新进程启动 Engine.Recover()", "flow": "SQLite(Schema 8) → store.ListOpenJobs → Engine.Recover(new epoch=E2)", "payload": "启动先跑 MigrateAllLegacyV8，再扫 effects 中 state='dispatched' && !Replayable（原 epoch=E1 已死）", "log": "Engine.Recover 命中未关闭作业: kind=tool, state=dispatched, replayable=false", "diff": "旧版需向每条路由派 runtime.recoveryBarrier → engine.barrier → engine.recover 三连提交"}, {"n": 4, "from": 3, "to": 1, "loop": "tx", "label": "单事务 CmdRecoverUnknown（严禁重放）", "flow": "Engine.Recover → Engine.Do(CmdRecoverUnknown) → store.Commit(rev 6→7)", "payload": "engine.go:172 SAFETY：永不清空原 effect_claims，将 Execution 与 Effect 转 unknown，Run 终结为 failed", "log": "[committed #9] execution.unknown · [#10] run.failed · [#11] thread.status_changed\nMock MCP 调用总次数保持 = 1（0 次重放！）", "diff": "旧版恢复后 revision 12→15（+3 次提交），新版仅 revision 6→7（+1 次原子提交）且事件更精准"}, {"n": 5, "from": 0, "to": 1, "loop": "tx", "label": "人工 :verify + :resume 解除阻塞", "flow": "httpapi → CmdVerifyExecution → CmdResumeThread", "payload": "人工核实外部系统无副作用后通过公开 API 提交核验结论，随后解除 Thread 暂停", "log": "POST .../executions/{id}:verify(failed) -> 200 · POST .../threads/{id}:resume -> 200", "diff": "保留完整核验与恢复闭环（偏差 D01 显式保留 listExecutions/verifyExecution/resumeThread）"}, {"n": 6, "from": 0, "to": 4, "loop": "inner", "label": "原线程继续新对话（总调用仍为 1）", "flow": "新 CmdSubmitInput → 新 Run → Model → 完成", "payload": "同一 Thread 正常接受新输入完成答复，证明恢复未破坏历史状态且永不重放旧工具", "log": "新 Run 完成: answer=\"恢复续跑成功\" · 全程 Mock MCP 总调用 = 1", "diff": "与旧版完全等价，原线程 100% 可续"}], "oldRaw": "SIGKILL 前: rev=12, effects末尾=tool.execute[dispatched]\n恢复后    : rev=15 (+3 次提交: recoveryBarrier/barrier/recover), effects末尾=tool.execute[unknown]\nMock MCP 计数: 杀前=1 -> 恢复后=1 -> 续聊后=1", "newRaw": "SIGKILL 前: rev=6, effects末尾=tool[dispatched], claims=[{'effectId': 'job_8ea03303ea73', 'worker': 'tool-worker', 'epoch': '64fd1c23aa55'}]\n恢复后    : rev=7 (+1 次提交: CmdRecoverUnknown), effects末尾=tool[unknown], 原 claim 保留\nMock MCP 计数: 杀前=1 -> 恢复后=1 -> 续聊后=1\n恢复事件: #9 execution.unknown -> #10 run.failed -> #11 thread.status_changed"}, {"id": "c6", "tab": "Case 6 · 隔离越权、委派与 Trace", "title": "Case 6 · ThreadScope 越权工具硬拦截 + subagent_start 子委派 + views Run Trace", "summary": "展示 Bot/Plugin 场景下的安全边界与父子会话协作：隔离线程单点五重拦截伪造的 bash 调用；同步委派在单一 thread.State 内完成父子 Run 协作并收敛 deliveryState=processed。", "stats": [["隔离可见 / 伪造 bash", "仅 ping / 硬拒", "仅 ping / 硬拒", "零越权执行"], ["deliveryState 收敛", "None", "processed", "修复悬空态"], ["委派线程提交数", "20 (+ctrl 7)", "11 (+ctrl 0)", "−45%"], ["委派 inbox / records", "20 (全库49) / 18种", "0 条 / 2 种 (7行)", "行数 −81%"]], "steps": [{"n": 1, "from": 3, "to": 4, "loop": "outer", "label": "ctxbuild.assembleTools 按 Scope 裁剪", "flow": "ctxbuild → Mock Model（隔离无工作区线程）", "payload": "ThreadScope(builtins=false, allow=[mcp__demo__ping]) 过滤所有内置工具，模型只拿到 1 个工具定义", "log": "Model 实收 prompt.tools = ['mcp__demo__ping']（不含 bash/read/write）", "diff": "预览与运行共用同一 assembleTools 函数，消除旧版 preview 与 runtime 工具目录分裂"}, {"n": 2, "from": 3, "to": 1, "loop": "inner", "label": "模型伪造调用 bash → CheckToolAllowed 硬拒", "flow": "Model(tool_call:bash) → thread.State.CheckToolAllowed", "payload": "内循环五重校验（TextOnly/子代理/ThreadScope/EnabledTools/AdvertisedTools）当场拒掉，绝不创建执行作业", "log": "回喂模型错误: \"PERMISSION_DENIED: tool is outside thread scope: bash\"\n随后模型改调白名单 mcp__demo__ping -> \"隔离工具调用完成\"", "diff": "旧版分散在 execution/context 与 decision/tool_admission；新版收敛到 thread/turn.go:799 单点门禁"}, {"n": 3, "from": 3, "to": 1, "loop": "tx", "label": "父 Run 调 subagent_start(reviewer@1)", "flow": "JobRunner → Engine.Do(CmdStartDelegation) → store.Commit", "payload": "单事务在同一个 thread.State 内创建子 Conversation、子 Run 与 Delegation，直接派发子 Run JobModel", "log": "[committed #24] run.started (child) · [#25] turn.requested · [#26] model.dispatched", "diff": "旧版需先跑 delegation.reserve + delegation.foregroundTimeout 两个 Effect，全库产生 49 条 inbox"}, {"n": 4, "from": 3, "to": 1, "loop": "tx", "label": "子 Run 完结即时回流父 Run", "flow": "子 Model 完成 → notifyParentDelegation → settleDelegationDeliveries", "payload": "子答复作为工具结果写回父 Run，DelegationDelivery 从 Pending→Incorporated→Processed 闭环，立即开启父 Turn 2", "log": "[committed #29] run.completed(child) · [#30] tool.completed(parent) · [#31] turn.requested(parent)\ndelegation: status=completed, deliveryState=processed", "diff": "旧版返回 deliveryState=null；新版确保交付完结状态收敛，防止父 Thread 卡在 running"}, {"n": 5, "from": 0, "to": 2, "loop": "inner", "label": "views.RunTrace 只读投影观测事实", "flow": "GET /v1/observation/runs/{id}/trace → internal/views/trace.go", "payload": "直接从 thread_state.ModelAttempts / Executions / Delegations 投影，彻底删除 2,063 行 observation 包", "log": "Trace facts = ['run', 'model_attempt', 'tool_invocation', 'model_attempt', 'delegation']\nmodel_attempt = [{'status': 'complete', 'inTok': 37, 'outTok': 11}, {'status': 'complete', 'inTok': 37, 'outTok': 11}] (37/11 token 及起止时间完整)", "diff": "旧版依赖 query/observation(2,063L) + observationcache(82L) 扫 18 种 records 拼装"}], "oldRaw": "隔离拦截: PERMISSION_DENIED: tool is outside Run.EnabledTools: bash\n委派 DB : rev=20 (+ctrl 7), inbox=20 (全库 49), effects=10\nrecords (18 种 / 37 行):\n  message:7, engine_history:3, engine_model_timing:3, engine_request:3\n  engine_usage:3, turn:3, conversation:2, message_listing:2\n  run:2, delegation:1, delegation_report:1, engine_file_binding:1\n  engine_file_settlement:1, engine_tool:1, input:1, input_preparation:1\n  thread:1, tool_admission:1", "newRaw": "隔离拦截: PERMISSION_DENIED: tool is outside thread scope: bash\n委派 DB : rev=11 (+ctrl 0), inbox=0, effects=5\nrecords (2 种 / 7 行):\n  message:6, thread_state:1\nTrace   : facts=['run', 'model_attempt', 'tool_invocation', 'model_attempt', 'delegation'] · modelAttempts=[{'status': 'complete', 'inTok': 37, 'outTok': 11}, {'status': 'complete', 'inTok': 37, 'outTok': 11}]"}];
+
+  function esc(s) {
+    return String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  }
+
+  // ===== TAB 1: DOMAIN CONCEPTS & INNER/OUTER DUAL-LOOP ARCHITECTURE =====
+  function renderDomainTab() {
+    return `
+      <section class="card">
+        <div class="card-head">
+          <h2>一、新架构的「内外两重循环」全景对照（如何映射你熟悉的旧双循环心智模型）</h2>
+          <span class="sub">保留「内循环非 I/O 确定性推进 + 外循环事务外 I/O 执行回流」本质，剔除中间 7 层转发与 SQLite inbox 全量重载</span>
+        </div>
+        <div class="svg-box">
+          <svg viewBox="0 0 920 356" width="920" height="356" role="img" aria-label="新旧内外双循环组件拓扑对照图">
+            <defs>
+              <marker id="da" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 2 L 8 5 L 1 8 z" fill="var(--muted-foreground,#64748b)"/>
+              </marker>
+            </defs>
+
+            <!-- LEFT: OLD DUAL LOOP -->
+            <text x="14" y="20" font-size="13" font-weight="700" fill="var(--warning,#b45309)">重构前 cb5fc22 · 通用 Actor + SQLite Inbox 双循环</text>
+            <rect x="14" y="30" width="430" height="148" rx="10" fill="rgba(2,132,199,0.06)" stroke="var(--info,#0284c7)" stroke-width="1.4" stroke-dasharray="6 4"/>
+            <text x="26" y="49" font-size="11.5" font-weight="700" fill="var(--info,#0284c7)">内循环（非 I/O · 每条消息全量 LoadSnapshot）</text>
+            <rect x="26" y="58" width="122" height="52" rx="7" fill="var(--card,#fff)" stroke="var(--border,#94a3b8)"/>
+            <text x="34" y="77" font-size="11" font-weight="700" fill="var(--foreground,#0f172a)">Thread Actor</text>
+            <text x="34" y="94" font-size="10" fill="var(--muted-foreground,#475569)">读 SQLite inbox</text>
+            <line x1="150" y1="84" x2="168" y2="84" stroke="var(--muted-foreground,#64748b)" stroke-width="1.4" marker-end="url(#da)"/>
+            <rect x="172" y="58" width="124" height="52" rx="7" fill="var(--card,#fff)" stroke="var(--border,#94a3b8)"/>
+            <text x="180" y="77" font-size="11" font-weight="700" fill="var(--foreground,#0f172a)">decision 7 flow</text>
+            <text x="180" y="94" font-size="10" fill="var(--muted-foreground,#475569)">59 Kind/370解码</text>
+            <line x1="298" y1="84" x2="316" y2="84" stroke="var(--muted-foreground,#64748b)" stroke-width="1.4" marker-end="url(#da)"/>
+            <rect x="320" y="58" width="112" height="52" rx="7" fill="var(--card,#fff)" stroke="var(--border,#94a3b8)"/>
+            <text x="328" y="77" font-size="11" font-weight="700" fill="var(--foreground,#0f172a)">ProjectEvents</text>
+            <text x="328" y="94" font-size="10" fill="var(--muted-foreground,#475569)">事后快照 diff</text>
+            <text x="26" y="132" font-size="10.2" fill="var(--warning,#b45309)">痛点：rpcParams 二次编码 · 10ms 轮询 · @runtime-control 跨路由</text>
+            <text x="26" y="149" font-size="10.2" fill="var(--warning,#b45309)">单次输入 3 跳 Actor，单次工具回合 19 条 inbox / 18 种 records</text>
+
+            <!-- Bridge Old Inner <-> Outer -->
+            <line x1="130" y1="180" x2="130" y2="210" stroke="var(--warning,#d97706)" stroke-width="1.6" marker-end="url(#da)"/>
+            <text x="138" y="199" font-size="10" fill="var(--muted-foreground,#475569)">25 种 Effect 落表</text>
+            <line x1="330" y1="210" x2="330" y2="180" stroke="var(--info,#0284c7)" stroke-width="1.6" marker-end="url(#da)"/>
+            <text x="338" y="199" font-size="10" fill="var(--muted-foreground,#475569)">写回 inbox 队列</text>
+
+            <rect x="14" y="214" width="430" height="124" rx="10" fill="var(--warning-surface,rgba(217,119,6,0.09))" stroke="var(--warning,#d97706)" stroke-width="1.4" stroke-dasharray="6 4"/>
+            <text x="26" y="233" font-size="11.5" font-weight="700" fill="var(--warning,#b45309)">外循环（外部 I/O · Effect Worker 碎片化异步接力）</text>
+            <text x="26" y="255" font-size="10.5" fill="var(--foreground,#0f172a)">• context.prepare（独立 Effect + 回 inbox） · input.finish</text>
+            <text x="26" y="274" font-size="10.5" fill="var(--foreground,#0f172a)">• compaction.generate（再切回 context.prepare） · model.generate</text>
+            <text x="26" y="293" font-size="10.5" fill="var(--foreground,#0f172a)">• tool.prepare / tool.execute · delegation.reserve · files.settle</text>
+            <text x="26" y="315" font-size="10.2" fill="var(--muted-foreground,#475569)">另含 observationcache / goal / backgroundtask 等大量死切片</text>
+
+            <!-- RIGHT: NEW DUAL LOOP -->
+            <text x="476" y="20" font-size="13" font-weight="700" fill="var(--success,#059669)">重构后 ce589a7 · 方案 B2 类型化 Thread Loop 双循环</text>
+            <rect x="476" y="30" width="430" height="148" rx="10" fill="rgba(2,132,199,0.08)" stroke="var(--info,#0284c7)" stroke-width="1.6"/>
+            <text x="488" y="49" font-size="11.5" font-weight="700" fill="var(--info,#0284c7)">内循环（非 I/O · 入口=per-threadID threadLoop 内存串行）</text>
+            <rect x="488" y="58" width="122" height="54" rx="7" fill="var(--card,#fff)" stroke="var(--info,#0284c7)"/>
+            <text x="496" y="76" font-size="11" font-weight="700" fill="var(--info,#0284c7)">threadLoop</text>
+            <text x="496" y="92" font-size="9.8" fill="var(--muted-foreground,#475569)">内存常驻 State</text>
+            <text x="496" y="105" font-size="9.8" fill="var(--muted-foreground,#475569)">零 SQLite inbox</text>
+            <line x1="612" y1="85" x2="628" y2="85" stroke="var(--info,#0284c7)" stroke-width="1.5" marker-end="url(#da)"/>
+            <rect x="632" y="58" width="126" height="54" rx="7" fill="var(--card,#fff)" stroke="var(--info,#0284c7)"/>
+            <text x="640" y="76" font-size="11" font-weight="700" fill="var(--info,#0284c7)">State.Apply()</text>
+            <text x="640" y="92" font-size="9.8" fill="var(--muted-foreground,#475569)">Clone() + 纯转移</text>
+            <text x="640" y="105" font-size="9.8" fill="var(--muted-foreground,#475569)">直出 Tx/Events</text>
+            <line x1="760" y1="85" x2="776" y2="85" stroke="var(--success,#059669)" stroke-width="1.5" marker-end="url(#da)"/>
+            <rect x="780" y="58" width="114" height="54" rx="7" fill="rgba(16,185,129,0.12)" stroke="var(--success,#059669)"/>
+            <text x="788" y="76" font-size="11" font-weight="700" fill="var(--success,#059669)">store.Commit</text>
+            <text x="788" y="92" font-size="9.8" fill="var(--muted-foreground,#475569)">Schema 8 单事务</text>
+            <text x="788" y="105" font-size="9.8" fill="var(--muted-foreground,#475569)">@counters 原子</text>
+            <text x="488" y="133" font-size="10.2" fill="var(--success,#059669)">入口：24 种强类型 Command · 仅写 thread_state(1) + message(N)</text>
+            <text x="488" y="150" font-size="10.2" fill="var(--success,#059669)">提交失败立即 evictSelf 重载，严保内存与 SQLite 零分叉</text>
+
+            <!-- Bridge New Inner <-> Outer -->
+            <line x1="590" y1="180" x2="590" y2="210" stroke="var(--warning,#d97706)" stroke-width="1.8" marker-end="url(#da)"/>
+            <text x="598" y="199" font-size="10" font-weight="700" fill="var(--warning,#b45309)">5 种 Job (Schedule)</text>
+            <line x1="785" y1="210" x2="785" y2="180" stroke="var(--info,#0284c7)" stroke-width="1.8" marker-end="url(#da)"/>
+            <text x="793" y="199" font-size="10" font-weight="700" fill="var(--info,#0284c7)">Engine.Do(回流)</text>
+
+            <rect x="476" y="214" width="430" height="124" rx="10" fill="rgba(16,185,129,0.08)" stroke="var(--success,#059669)" stroke-width="1.6"/>
+            <text x="488" y="233" font-size="11.5" font-weight="700" fill="var(--success,#059669)">外循环（事务外 I/O · loop.JobRunner + 能力组件）</text>
+            <text x="488" y="255" font-size="10.4" fill="var(--foreground,#0f172a)">• JobModel(不可重放)：内联 ctxbuild + 压缩(70%/90%) → Model + LiveHub</text>
+            <text x="488" y="274" font-size="10.5" fill="var(--foreground,#0f172a)">• JobTool (不可重放)：tool.Prepare 安全预检 → dispatched 落盘 → local/MCP 执行</text>
+            <text x="488" y="293" font-size="10.5" fill="var(--foreground,#0f172a)">• JobFilesSettle / JobDelegationTimeout (可重放) · Engine.Recover 崩溃标 unknown</text>
+            <text x="488" y="315" font-size="10.2" fill="var(--success,#059669)">读侧独立：internal/views 直读 State 投影 HTTP 与 RunTrace（零扫描、零缓存层）</text>
+          </svg>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>二、核心领域概念（Domain Concepts）与强类型数据载体</h2>
+          <span class="sub">所有状态收敛至 <code>internal/thread/state.go</code> 单一聚合，沿用 SQLite Schema 8 物理表</span>
+        </div>
+        <div class="concept-grid">
+          <div class="c-box inner-accent">
+            <div class="c-title"><span>1. 聚合根实体树 <code>thread.State</code></span><span class="ltag ltag-inner">内循环独占</span></div>
+            <div class="c-body">
+              <code>Thread</code>（并发串行边界 / 暂停 / 归档）→ <code>Conversation</code>（主/子会话 / <code>ThreadScope</code> / 压缩检查点）→ <code>Run</code>（执行状态机 / <code>PendingNextTurns</code> / <code>EnabledTools</code>）→ <code>Turn</code>（单拍模型调用 / <code>AdvertisedTools</code>）→ <code>Wait</code> / <code>Execution</code> / <code>Delegation</code>。整棵树落为 1 行 <code>thread_state</code>，消息按行落 <code>message</code>。
+            </div>
+          </div>
+          <div class="c-box inner-accent">
+            <div class="c-title"><span>2. 驱动内循环：24 种 <code>Command</code></span><span class="ltag ltag-inner">非 I/O 输入</span></div>
+            <div class="c-body">
+              • <b>外部入口 (9)</b>：<code>CreateThread</code> / <code>SubmitInput</code> / <code>UpdateConfig</code> / <code>Stop</code> / <code>Resume</code> / <code>Archive</code> / <code>ResolvePermission</code> / <code>AnswerWait</code> / <code>ProvideRequiredFile</code><br>
+              • <b>外循环回流 (13)</b>：<code>ModelDispatched/Completed</code>、<code>ToolPrepared/Dispatched/Completed</code>、<code>CompactionStarted/Completed</code>、<code>Start/Cancel/TimeoutDelegation</code>、<code>FilesBound/Settled</code>、<code>RecordSkillEvidence</code><br>
+              • <b>核验与崩溃恢复 (2)</b>：<code>VerifyExecution</code>、<code>RecoverUnknown</code>
+            </div>
+          </div>
+          <div class="c-box store-accent">
+            <div class="c-title"><span>3. 内循环输出：<code>thread.Tx</code></span><span class="ltag ltag-tx">短事务原子包</span></div>
+            <div class="c-body">
+              纯函数 <code>State.Apply(now, cmd)</code> 零副作用算出本次落盘所需的全部变更：<code>StateChanged</code>、<code>NewMessages</code>、新派发 <code>Jobs</code>、<code>CancelledJobIDs</code>、公开 <code>Events</code> 与幂等 <code>Receipt</code>，由 <code>store.Commit</code> 一次 SQLite 事务提交。
+            </div>
+          </div>
+          <div class="c-box outer-accent">
+            <div class="c-title"><span>4. 驱动外循环：5 种 <code>JobKind</code></span><span class="ltag ltag-outer">事务外 I/O</span></div>
+            <div class="c-body">
+              • <b>不可重放 (<code>Replayable=false</code>)</b>：<code>model</code>、<code>tool</code> —— 先落盘 <code>dispatched + process_epoch</code> 再出网，崩溃重启强制转 <code>unknown</code>。<br>
+              • <b>可重放 (<code>Replayable=true</code>)</b>：<code>files_settle</code>、<code>delegation_timeout</code>。<br>
+              • <b>旧库迁移兜底</b>：<code>compaction</code>（新流程自动压缩已内联于 <code>runModelJob</code>）。
+            </div>
+          </div>
+          <div class="c-box store-accent">
+            <div class="c-title"><span>5. 双通道事件：Committed vs Live</span><span class="ltag ltag-tx">可观测契约</span></div>
+            <div class="c-body">
+              • <b>Committed Event</b>：随短事务写入 <code>events</code> 表并分配单调 <code>#seq</code>（支持 WS/SSE 断线续传与 <code>410 CURSOR_EXPIRED</code>）。<br>
+              • <b>Live Frame</b>：外循环流式增量经 <code>LiveHub</code> 内存直推 WS/SSE（<code>thinking_delta</code> / <code>text_delta</code> / <code>tool_call_delta</code>），不写盘。
+            </div>
+          </div>
+          <div class="c-box outer-accent">
+            <div class="c-title"><span>6. 4 个本地扩展适配器 + <code>views</code></span><span class="ltag ltag-outer">外围能力</span></div>
+            <div class="c-body">
+              <code>localconfig</code>（配置/凭据/MCP/<code>loadAgent</code>）、<code>workspacefiles</code>（唯一 <code>local</code> 模式前后快照）、<code>localinputs</code>（附件冻结/<code>read_attachment</code>）、<code>localskills</code>（技能源同步冻结）；<code>internal/views</code> 只读投影 HTTP 与 <code>RunTrace</code>。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>三、旧组件 → 新组件 1-to-1 职责映射表</h2>
+          <span class="sub">帮你直接把旧架构的每一个部件准确对号入座到新架构</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>所属层</th><th>旧架构部件（cb5fc22）</th><th>新架构对应部件（方案 B2）</th><th>本质变化与精简收益</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="ltag ltag-inner">内循环入口</span></td>
+                <td><code>inf/actor</code> + SQLite <code>inbox</code> 表 + <code>runtimeapi</code> + <code>runtime/invoke</code></td>
+                <td><code>loop.Engine</code> + per-<code>threadID</code> <code>threadLoop</code> goroutine</td>
+                <td>内存 channel 串行取代 SQLite <code>inbox</code> 排队；常驻内存 <code>State</code> 消除每消息全量 <code>LoadSnapshot</code>；去除 <code>rpcParams</code> 与 10ms 轮询</td>
+              </tr>
+              <tr>
+                <td><span class="ltag ltag-inner">内循环裁决</span></td>
+                <td><code>application/decision</code> (44 文件 / 7 flow) + <code>predicate</code> + <code>ProjectEvents</code></td>
+                <td><code>thread.State.Apply()</code> + <code>State.Clone()</code> + <code>CheckToolAllowed()</code></td>
+                <td>强类型纯状态机取代 59 种 KV <code>RecordKind</code> 与 370 处 <code>Unmarshal</code>；状态转移直出事件替代事后 diff</td>
+              </tr>
+              <tr>
+                <td><span class="ltag ltag-tx">事务持久化</span></td>
+                <td><code>inf/sqlite</code> + <code>durable/*</code> + <code>control (@runtime-control)</code></td>
+                <td><code>store.Store.Commit</code> + <code>@counters</code> + <code>MigrateAllLegacyV8</code></td>
+                <td>零 DDL 复用 Schema 8；单事务同时写聚合/消息/回执/事件/ID 计数；启动一次性折叠旧库</td>
+              </tr>
+              <tr>
+                <td><span class="ltag ltag-outer">外循环执行</span></td>
+                <td><code>application/effect</code> (28f) + <code>execution</code> (51f) + <code>inf/livebuffer</code></td>
+                <td><code>loop.JobRunner</code> + <code>ctxbuild</code> + <code>loop.LiveHub</code></td>
+                <td>25 种 Effect 收拢为 5 种 Job；上下文组装与 70%/90% 压缩内联在 <code>runModelJob</code> 事务外完成，省掉多轮往返</td>
+              </tr>
+              <tr>
+                <td><span class="ltag ltag-tx">只读与观测</span></td>
+                <td><code>query</code> + <code>query/observation</code> (2,063L) + <code>inf/observationcache</code></td>
+                <td><code>internal/views</code> (<code>views.go</code> + <code>trace.go</code>)</td>
+                <td>删除未用 metrics/cohort/graph，直读强类型聚合投影 HTTP 与 <code>RunTrace</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+  }
+
+  // ===== SWIMLANE COMPONENT DATAFLOW SVG GENERATOR =====
+  const LANES = [
+    { x: 96,  title: '客户端 / httpapi', sub: 'HTTP · WS · SSE', tone: 'neutral' },
+    { x: 274, title: '内循环 · threadLoop', sub: 'State.Apply (非I/O)', tone: 'inner' },
+    { x: 458, title: 'SQLite · store', sub: 'Schema 8 短事务', tone: 'tx' },
+    { x: 642, title: '外循环 · JobRunner', sub: 'ctxbuild / tool / Live', tone: 'outer' },
+    { x: 824, title: '外部世界', sub: 'Model / FS / MCP / 人', tone: 'neutral' },
+  ];
+
+  function buildSwimlaneSvg(c) {
+    const topY = 58, rowH = 52;
+    const h = topY + c.steps.length * rowH + 26;
+    const out = [
+      `<defs>
+        <marker id="ai" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 2 L8 5 L1 8 z" fill="var(--info,#0284c7)"/></marker>
+        <marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 2 L8 5 L1 8 z" fill="var(--success,#059669)"/></marker>
+        <marker id="ao" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 2 L8 5 L1 8 z" fill="var(--warning,#d97706)"/></marker>
+      </defs>`
+    ];
+
+    // Subtle zone backgrounds for Inner Loop (lanes 1-2) and Outer Loop (lane 3)
+    out.push(`<rect x="192" y="4" width="350" height="${h-10}" rx="10" fill="rgba(2,132,199,0.04)" stroke="rgba(2,132,199,0.22)" stroke-dasharray="5 4"/>`);
+    out.push(`<rect x="556" y="4" width="172" height="${h-10}" rx="10" fill="rgba(217,119,6,0.05)" stroke="rgba(217,119,6,0.25)" stroke-dasharray="5 4"/>`);
+
+    // Lane headers and lifelines
+    for (const l of LANES) {
+      const stroke = l.tone === 'inner' ? 'var(--info,#0284c7)' : l.tone === 'tx' ? 'var(--success,#059669)' : l.tone === 'outer' ? 'var(--warning,#d97706)' : 'var(--border,#94a3b8)';
+      const textC = l.tone === 'inner' ? 'var(--info,#0284c7)' : l.tone === 'tx' ? 'var(--success,#059669)' : l.tone === 'outer' ? 'var(--warning,#b45309)' : 'var(--foreground,#0f172a)';
+      out.push(`<line x1="${l.x}" y1="50" x2="${l.x}" y2="${h-14}" stroke="var(--border,#cbd5e1)" stroke-width="1.4" stroke-dasharray="4 4"/>`);
+      out.push(`<rect x="${l.x-78}" y="12" width="156" height="36" rx="7" fill="var(--card,#ffffff)" stroke="${stroke}" stroke-width="1.4"/>`);
+      out.push(`<text x="${l.x}" y="27" text-anchor="middle" font-size="11.2" font-weight="700" fill="${textC}">${esc(l.title)}</text>`);
+      out.push(`<text x="${l.x}" y="41" text-anchor="middle" font-size="9.6" fill="var(--muted-foreground,#64748b)">${esc(l.sub)}</text>`);
+    }
+
+    // Step arrows with numbered badges
+    c.steps.forEach((s, idx) => {
+      const y = topY + idx * rowH + 28;
+      const x1 = LANES[s.from].x;
+      const x2 = LANES[s.to].x;
+      const color = s.loop === 'inner' ? 'var(--info,#0284c7)' : s.loop === 'tx' ? 'var(--success,#059669)' : 'var(--warning,#d97706)';
+      const marker = s.loop === 'inner' ? 'url(#ai)' : s.loop === 'tx' ? 'url(#at)' : 'url(#ao)';
+      const fillBg = s.loop === 'inner' ? 'rgba(2,132,199,0.12)' : s.loop === 'tx' ? 'rgba(16,185,129,0.12)' : 'rgba(217,119,6,0.13)';
+      let geom = '';
+      let midX = (x1 + x2) / 2;
+      if (x1 === x2) {
+        // Self-loop on lane
+        geom = `<path d="M ${x1} ${y-8} C ${x1+58} ${y-8}, ${x1+58} ${y+10}, ${x1+4} ${y+10}" fill="none" stroke="${color}" stroke-width="1.8" marker-end="${marker}"/>`;
+        midX = x1;
+      } else {
+        const dir = x2 > x1 ? 1 : -1;
+        geom = `<line x1="${x1 + dir*4}" y1="${y}" x2="${x2 - dir*6}" y2="${y}" stroke="${color}" stroke-width="2" marker-end="${marker}"/>`;
+      }
+      const pillW = Math.min(310, Math.max(170, s.label.length * 8.2 + 34));
+      const pillX = Math.max(12, Math.min(908 - pillW, midX - pillW / 2));
+      out.push(`
+        <g class="step-g ${idx===0 ? 'selected' : ''}" data-step="${s.n}">
+          ${geom}
+          <rect class="step-pill" x="${pillX}" y="${y - 23}" width="${pillW}" height="20" rx="10" fill="var(--card,#ffffff)" stroke="${color}" stroke-width="1.3"/>
+          <rect x="${pillX}" y="${y - 23}" width="${pillW}" height="20" rx="10" fill="${fillBg}"/>
+          <circle cx="${pillX + 11}" cy="${y - 13}" r="8.5" fill="${color}"/>
+          <text x="${pillX + 11}" y="${y - 9.5}" text-anchor="middle" font-size="10" font-weight="800" fill="#ffffff">${s.n}</text>
+          <text x="${pillX + 24}" y="${y - 9.5}" font-size="10.5" font-weight="700" fill="var(--foreground,#0f172a)">${esc(s.label)}</text>
+        </g>
+      `);
+    });
+
+    return `<svg viewBox="0 0 920 ${h}" width="920" height="${h}" role="img" aria-label="${esc(c.title)} 部件泳道数据流图">${out.join('')}</svg>`;
+  }
+
+  function renderCaseTab(c) {
+    const loopLabel = (l) => l === 'inner' ? '<span class="ltag ltag-inner">内循环·非I/O</span>' : l === 'tx' ? '<span class="ltag ltag-tx">短事务落盘</span>' : '<span class="ltag ltag-outer">外循环·I/O</span>';
+    return `
+      <section class="card">
+        <div class="card-head">
+          <h2>${esc(c.title)}</h2>
+          <span class="sub">点击下方泳道图上的任意编号或表格行，双向高亮对应数据流与真实日志</span>
+        </div>
+        <div class="goal-strip">${esc(c.summary)}</div>
+        <div class="stat-grid">
+          ${c.stats.map(([lbl, ov, nv, tag]) => `
+            <div class="stat-tile">
+              <span class="stat-lbl">${esc(lbl)}</span>
+              <span class="stat-val"><span class="stat-old">${esc(ov)}</span>${esc(nv)}</span>
+              <span class="stat-tag">${esc(tag)}</span>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>部件数据流向泳道图（蓝=内循环非 I/O · 绿=SQLite 短事务 · 橙=外循环 I/O）</h2>
+          <span class="sub">编号 ①..${c.steps.length} 与下方「关键日志、公开事件及新旧差异表」严格 1-to-1 对应</span>
+        </div>
+        <div class="svg-box" id="swimlaneBox">${buildSwimlaneSvg(c)}</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>步骤 1-to-1 映射：数据流向 · 真实关键日志与事件 · 新旧架构差异</h2>
+          <span class="sub">所有事件号 <code>#seq</code>、延迟、SQLite 修订与调用计数均采集自双版本真机同机实跑</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:14%">步骤与循环</th>
+                <th style="width:27%">部件数据流与载荷</th>
+                <th style="width:35%">对应真实日志与公开事件</th>
+                <th style="width:24%">对比旧架构 (cb5fc22)</th>
+              </tr>
+            </thead>
+            <tbody id="stepTbody">
+              ${c.steps.map((s, idx) => `
+                <tr class="step-row ${idx===0 ? 'selected' : ''}" data-step="${s.n}">
+                  <td>
+                    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px"><span class="step-num">${s.n}</span>${loopLabel(s.loop)}</div>
+                  </td>
+                  <td>
+                    <div><b>${esc(s.flow)}</b></div>
+                    <div class="sub">${esc(s.payload)}</div>
+                  </td>
+                  <td><div class="log-cell">${esc(s.log)}</div></td>
+                  <td class="sub">${esc(s.diff)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+        <details class="raw-box">
+          <summary>展开双版本完整 SQLite 物理表实测现场（Old cb5fc22 vs New）</summary>
+          <div class="raw-split">
+            <div>
+              <div style="font-size:11.5px;font-weight:700;color:var(--warning,#b45309);margin-bottom:4px">旧架构 cb5fc22 物理表采样</div>
+              <pre class="raw-pre">${esc(c.oldRaw)}</pre>
+            </div>
+            <div>
+              <div style="font-size:11.5px;font-weight:700;color:var(--success,#059669);margin-bottom:4px">新架构（方案 B2）物理表采样</div>
+              <pre class="raw-pre">${esc(c.newRaw)}</pre>
+            </div>
+          </div>
+        </details>
+      </section>
+    `;
+  }
+
+  const tabsEl = document.getElementById('dlTabs');
+  const hostEl = document.getElementById('dlHost');
+  const TABS = [
+    { id: 'domain', label: '0. 领域概念与内外双循环总图' },
+    ...CASES.map(c => ({ id: c.id, label: c.tab })),
+  ];
+  tabsEl.innerHTML = TABS.map((t, i) =>
+    `<button class="dl-tab ${i === 0 ? 'active' : ''}" type="button" data-id="${t.id}">${t.label}</button>`
+  ).join('');
+
+  function wireStepSync() {
+    const box = document.getElementById('swimlaneBox');
+    const tbody = document.getElementById('stepTbody');
+    if (!box || !tbody) return;
+    function selectStep(n, scrollRow) {
+      box.querySelectorAll('.step-g').forEach(g => g.classList.toggle('selected', g.dataset.step === String(n)));
+      tbody.querySelectorAll('.step-row').forEach(r => {
+        const hit = r.dataset.step === String(n);
+        r.classList.toggle('selected', hit);
+        if (hit && scrollRow) r.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+    box.addEventListener('click', (e) => {
+      const g = e.target.closest('.step-g');
+      if (g) selectStep(g.dataset.step, true);
+    });
+    tbody.addEventListener('click', (e) => {
+      const r = e.target.closest('.step-row');
+      if (r) selectStep(r.dataset.step, false);
+    });
+  }
+
+  function showTab(id) {
+    tabsEl.querySelectorAll('.dl-tab').forEach(b => b.classList.toggle('active', b.dataset.id === id));
+    if (id === 'domain') {
+      hostEl.innerHTML = renderDomainTab();
+    } else {
+      const c = CASES.find(x => x.id === id) || CASES[0];
+      hostEl.innerHTML = renderCaseTab(c);
+      wireStepSync();
+    }
+  }
+
+  tabsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('.dl-tab');
+    if (btn) showTab(btn.dataset.id);
+  });
+  showTab('domain');
+})();
+</script>
+<script>
+  document.getElementById('themeToggleBtn')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', cur);
+    localStorage.setItem('mg-theme', cur);
+  });
+</script>
+</body>
+</html>
