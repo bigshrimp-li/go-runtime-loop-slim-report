@@ -1,0 +1,1765 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Runtime Loop 重构报告与合并导读（方案 B2 · −56.35% Go 代码）</title>
+<!-- 模板版本：merge-guide-v1 -->
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif);
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--foreground, #0f172a);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mg-app {
+    max-width: 1280px;
+    margin: 0 auto;
+    display: grid;
+    gap: 14px;
+  }
+
+  /* Navigation & Meta Bar */
+  .mg-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px);
+  }
+  .mg-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mg-tab {
+    appearance: none;
+    border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f1f5f9);
+    color: var(--muted-foreground, #475569);
+    padding: 6px 12px;
+    border-radius: 999px;
+    font: 600 12.5px/1.2 var(--font-sans, sans-serif);
+    cursor: pointer;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .mg-tab:hover {
+    border-color: var(--primary, #0f766e);
+    color: var(--foreground, #0f172a);
+  }
+  .mg-tab.active {
+    background: var(--primary, #0f766e);
+    border-color: var(--primary, #0f766e);
+    color: var(--primary-foreground, #ffffff);
+  }
+  .mg-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--muted-foreground, #475569);
+  }
+  .mg-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f1f5f9);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    color: var(--foreground, #0f172a);
+  }
+  .mg-chip.ok {
+    border-color: var(--success, #059669);
+    background: var(--accent-surface, rgba(5, 150, 105, 0.12));
+    color: var(--success, #059669);
+    font-weight: 600;
+  }
+  .mg-expand-btn {
+    appearance: none;
+    border: 1px dashed var(--border, #cbd5e1);
+    background: transparent;
+    color: var(--muted-foreground, #475569);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .mg-expand-btn:hover {
+    border-color: var(--primary, #0f766e);
+    color: var(--foreground, #0f172a);
+  }
+  .mg-expand-btn.active {
+    border-style: solid;
+    border-color: var(--primary, #0f766e);
+    background: var(--accent-surface, rgba(15, 118, 110, 0.12));
+    color: var(--primary, #0f766e);
+    font-weight: 600;
+  }
+
+  /* Panels */
+  .mg-panel { display: none; gap: 14px; }
+  .mg-panel.active { display: grid; }
+  .mg-app.expand-all .mg-panel { display: grid; }
+  .mg-section-banner {
+    display: none;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--primary, #0f766e);
+    padding-top: 6px;
+  }
+  .mg-app.expand-all .mg-section-banner { display: block; }
+
+  /* Card */
+  .card {
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--foreground, #0f172a);
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted-foreground, #475569);
+  }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .kpi {
+    background: var(--secondary, #f8fafc);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+    display: grid;
+    gap: 3px;
+  }
+  .kpi-label {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #475569);
+    font-weight: 500;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--foreground, #0f172a);
+  }
+  .kpi-val.good { color: var(--success, #059669); }
+  .kpi-val.accent { color: var(--primary, #0f766e); }
+  .kpi-delta {
+    font-size: 11px;
+    color: var(--muted-foreground, #64748b);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+
+  /* Tables */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: calc(var(--radius, 10px) - 2px);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th, td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border, #e2e8f0);
+    text-align: left;
+    vertical-align: top;
+  }
+  tr:last-child td { border-bottom: none; }
+  th {
+    background: var(--secondary, #f1f5f9);
+    color: var(--muted-foreground, #475569);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  td.num, th.num {
+    text-align: right;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  td:first-child code {
+    white-space: nowrap;
+    word-break: normal;
+  }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--secondary, #f1f5f9);
+    color: var(--foreground, #0f172a);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .b-add { background: var(--accent-surface, rgba(5, 150, 105, 0.14)); color: var(--success, #059669); }
+  .b-mod { background: var(--warning-surface, rgba(217, 119, 6, 0.14)); color: var(--warning, #b45309); }
+  .b-del { background: var(--destructive-surface, rgba(220, 38, 38, 0.14)); color: var(--destructive, #dc2626); }
+  .b-same { background: var(--secondary, #e2e8f0); color: var(--muted-foreground, #475569); }
+  .b-cross { background: rgba(2, 132, 199, 0.14); color: var(--info, #0284c7); }
+  .b-hot { background: var(--destructive-surface, rgba(220, 38, 38, 0.14)); color: var(--destructive, #dc2626); margin-left: 6px; }
+  .b-pass { background: var(--accent-surface, rgba(5, 150, 105, 0.14)); color: var(--success, #059669); }
+
+  /* SVG Diagram Container */
+  .svg-box {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    background: var(--secondary, #f8fafc);
+    padding: 10px;
+  }
+  .svg-box svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-width: 620px;
+  }
+
+  /* Package Explorer Filters */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .filter-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .fpill {
+    appearance: none;
+    border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f1f5f9);
+    color: var(--muted-foreground, #475569);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .fpill.active {
+    background: var(--primary, #0f766e);
+    border-color: var(--primary, #0f766e);
+    color: var(--primary-foreground, #ffffff);
+  }
+  .search-input {
+    border: 1px solid var(--border, #cbd5e1);
+    background: var(--card, #ffffff);
+    color: var(--foreground, #0f172a);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    min-width: 210px;
+    outline: none;
+  }
+  .search-input:focus {
+    border-color: var(--primary, #0f766e);
+  }
+
+  /* Split Code Walkthrough */
+  .split-diff {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(260px, 0.9fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .code-pane {
+    border: 1px solid var(--border, #334155);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    overflow: hidden;
+    background: var(--code-background, #0f172a);
+    color: var(--code-foreground, #e2e8f0);
+    min-width: 0;
+  }
+  .code-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 8px 10px;
+    background: rgba(15, 23, 42, 0.65);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  }
+  .code-tab {
+    appearance: none;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: transparent;
+    color: #cbd5e1;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font: 11.5px var(--font-mono, ui-monospace, monospace);
+    cursor: pointer;
+  }
+  .code-tab.active {
+    background: var(--primary, #0f766e);
+    border-color: var(--primary, #0f766e);
+    color: #ffffff;
+  }
+  .code-scroll {
+    max-height: 460px;
+    overflow: auto;
+    padding: 8px 0;
+    font: 12px/1.6 var(--font-mono, ui-monospace, monospace);
+  }
+  .code-file { display: none; }
+  .code-file.active { display: block; }
+  .code-line {
+    display: flex;
+    padding: 0 12px;
+    white-space: pre;
+  }
+  .code-line.hl {
+    background: rgba(45, 212, 191, 0.16);
+    box-shadow: inset 3px 0 0 #2dd4bf;
+  }
+  .code-line.safety {
+    background: rgba(245, 158, 11, 0.16);
+    box-shadow: inset 3px 0 0 #f59e0b;
+  }
+  .ln {
+    width: 38px;
+    flex: none;
+    color: #64748b;
+    user-select: none;
+    text-align: right;
+    padding-right: 10px;
+  }
+  .chain-pane {
+    display: grid;
+    gap: 8px;
+  }
+  .chain-card {
+    appearance: none;
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    padding: 10px 12px;
+    background: var(--secondary, #f8fafc);
+    color: var(--foreground, #0f172a);
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+    font: inherit;
+    transition: border-color .15s, background .15s;
+  }
+  .chain-card:hover {
+    border-color: var(--primary, #0f766e);
+  }
+  .chain-card.active {
+    border-color: var(--primary, #0f766e);
+    background: var(--accent-surface, rgba(15, 118, 110, 0.1));
+  }
+  .chain-title {
+    font-weight: 700;
+    font-size: 12.5px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .chain-desc {
+    font-size: 12px;
+    color: var(--muted-foreground, #475569);
+    margin-top: 3px;
+  }
+  .chain-loc {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    color: var(--primary, #0f766e);
+    margin-top: 4px;
+  }
+
+  /* Logs */
+  .log-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .log-pre {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: calc(var(--radius, 10px) - 2px);
+    background: var(--code-background, #0f172a);
+    color: var(--code-foreground, #e2e8f0);
+    font: 11.5px/1.55 var(--font-mono, ui-monospace, monospace);
+    overflow: auto;
+    max-height: 400px;
+    white-space: pre;
+    border: 1px solid var(--border, #334155);
+  }
+  .log-pane { display: none; }
+  .log-pane.active { display: block; }
+  .copy-btn {
+    appearance: none;
+    border: 1px solid var(--border, #cbd5e1);
+    background: var(--secondary, #f1f5f9);
+    color: var(--foreground, #0f172a);
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .copy-btn:hover {
+    border-color: var(--primary, #0f766e);
+  }
+
+  /* Perf Bars */
+  .perf-bars {
+    display: grid;
+    gap: 10px;
+  }
+  .pbar-row {
+    display: grid;
+    gap: 4px;
+    padding: 8px 10px;
+    background: var(--secondary, #f8fafc);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: 8px;
+  }
+  .pbar-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pbar-track {
+    position: relative;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--border, #e2e8f0);
+    overflow: hidden;
+  }
+  .pbar-old {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: var(--warning, #d97706);
+    opacity: 0.35;
+    border-radius: 999px;
+  }
+  .pbar-new {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: var(--success, #059669);
+    border-radius: 999px;
+  }
+  .pbar-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--muted-foreground, #475569);
+  }
+
+  /* Notice callout */
+  .callout {
+    padding: 10px 14px;
+    border-radius: 8px;
+    border-left: 3px solid var(--primary, #0f766e);
+    background: var(--accent-surface, rgba(15, 118, 110, 0.08));
+    font-size: 12.5px;
+  }
+  .callout.warn {
+    border-left-color: var(--warning, #d97706);
+    background: var(--warning-surface, rgba(217, 119, 6, 0.1));
+  }
+
+  @media (max-width: 900px) {
+    .split-diff { grid-template-columns: 1fr; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+  }
+  @media print {
+    .mg-nav { display: none; }
+    .mg-panel { display: grid !important; }
+    .mg-section-banner { display: block !important; }
+  }
+</style>
+<meta name="description" content="Go Runtime Loop 方案 B2 重构报告：全量 Go 代码 −56.35%（61,773 → 26,967 行），66 → 33 包，1,000 条历史决策提速 130×，MyGo 零源码改动全绿通过。">
+<meta property="og:title" content="Go Runtime Loop 架构重构报告（方案 B2 · −56.35% Go 代码）">
+<meta property="og:description" content="架构前后对比、66→33 全量包维度明细、核心源码重点审阅、性能实测与全量验证日志。">
+<style>
+  :root {
+    --background: #f6f8fb;
+    --foreground: #0f172a;
+    --muted-foreground: #475569;
+    --card: #ffffff;
+    --secondary: #f1f5f9;
+    --border: #dbe3ec;
+    --primary: #0f766e;
+    --primary-foreground: #ffffff;
+    --accent: #0f766e;
+    --accent-surface: rgba(15, 118, 110, 0.10);
+    --success: #059669;
+    --warning: #b45309;
+    --warning-surface: rgba(217, 119, 6, 0.12);
+    --destructive: #dc2626;
+    --destructive-surface: rgba(220, 38, 38, 0.10);
+    --info: #0284c7;
+    --code-background: #0f172a;
+    --code-foreground: #e2e8f0;
+    --radius: 12px;
+  }
+  html[data-theme="dark"] {
+    --background: #0b1220;
+    --foreground: #e5edf8;
+    --muted-foreground: #94a3b8;
+    --card: #111a2e;
+    --secondary: #18233a;
+    --border: #263552;
+    --primary: #2dd4bf;
+    --primary-foreground: #042f2e;
+    --accent: #2dd4bf;
+    --accent-surface: rgba(45, 212, 191, 0.14);
+    --success: #34d399;
+    --warning: #fbbf24;
+    --warning-surface: rgba(251, 191, 36, 0.13);
+    --destructive: #f87171;
+    --destructive-surface: rgba(248, 113, 113, 0.14);
+    --info: #38bdf8;
+    --code-background: #070d19;
+    --code-foreground: #e2e8f0;
+  }
+  body {
+    background: var(--background);
+    padding: 20px 18px 56px !important;
+    transition: background .2s, color .2s;
+  }
+  .pub-hero {
+    max-width: 1280px;
+    margin: 0 auto 14px;
+    padding: 20px 22px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: linear-gradient(135deg, var(--card) 0%, var(--secondary) 100%);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .pub-hero h1 {
+    margin: 0;
+    font-size: 21px;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .pub-hero p {
+    margin: 5px 0 0;
+    font-size: 13px;
+    color: var(--muted-foreground);
+  }
+  .pub-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .theme-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--foreground);
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .theme-btn:hover { border-color: var(--primary); }
+  .pub-foot {
+    max-width: 1280px;
+    margin: 22px auto 0;
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+</style>
+<script>
+  (function() {
+    const saved = localStorage.getItem('mg-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+  })();
+</script>
+</head>
+<body>
+<header class="pub-hero">
+  <div>
+    <h1>Go Runtime Loop 架构重构报告（方案 B2 · 类型化 Thread Loop）</h1>
+    <p>全量 Go 代码 61,773 → 26,967 行（−56.35%）· 66 → 33 包 · 162 → 53 操作 · MyGo 零源码改动 57/57 全绿</p>
+  </div>
+  <div class="pub-actions">
+    <button class="theme-btn" id="themeToggleBtn" type="button">切换深色 / 浅色</button>
+  </div>
+</header>
+
+<div class="mg-app" id="mgApp">
+
+  <!-- Sticky Interactive Navigation -->
+  <nav class="mg-nav" aria-label="重构报告章节导航">
+    <div class="mg-tabs" role="tablist">
+      <button class="mg-tab active" type="button" data-panel="overview">1. 架构与总览</button>
+      <button class="mg-tab" type="button" data-panel="packages">2. 包维度明细 (66→33)</button>
+      <button class="mg-tab" type="button" data-panel="code">3. 核心代码导读</button>
+      <button class="mg-tab" type="button" data-panel="verify">4. 性能与实测日志</button>
+      <button class="mg-tab" type="button" data-panel="merge">5. 回归池与合入</button>
+    </div>
+    <div class="mg-meta">
+      <span class="mg-chip">cb5fc22..HEAD</span>
+      <span class="mg-chip ok">全量门禁 PASS</span>
+      <button class="mg-expand-btn" id="expandAllBtn" type="button">展开全部章节</button>
+    </div>
+  </nav>
+
+  <!-- ==================== PANEL 1: OVERVIEW & ARCHITECTURE ==================== -->
+  <section class="mg-panel active" id="panel-overview">
+    <div class="mg-section-banner">1. 架构与总览 · Plan B2 Typed Thread Loop</div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>重构量化总览（方案 B2 · 类型化 Thread Loop + Schema 8 复用）</h2>
+        <span class="card-sub">分支 <code>refactor/go-runtime-loop-slim</code> · 2026-12-09 · <code>mygo-workspace/</code> &amp; <code>plugins/</code> 零改动</span>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <span class="kpi-label">全量 Go 代码行数</span>
+          <span class="kpi-val good">−56.35%</span>
+          <span class="kpi-delta">61,773 → 26,967 行 (−34,806)</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">手写生产 Go（非 perf/gen）</span>
+          <span class="kpi-val good">−57.15%</span>
+          <span class="kpi-delta">60,543 → 25,941 行 (−34,602)</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Go 包数 / 文件数</span>
+          <span class="kpi-val accent">33 包 / 148 文件</span>
+          <span class="kpi-delta">原 66 包 / 456 文件 (−50% / −67.5%)</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">核心 Loop 新旧替代</span>
+          <span class="kpi-val good">−69.95%</span>
+          <span class="kpi-delta">27 旧包 29,033 → 5 新包 8,725 行</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">公开 HTTP/WS/SSE 契约</span>
+          <span class="kpi-val accent">53 ops / 50 路径</span>
+          <span class="kpi-delta">原 162 ops · MyGo 100% 兼容</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">1,000 条历史决策热路径</span>
+          <span class="kpi-val good">130× 加速</span>
+          <span class="kpi-delta">26.20ms → 0.20ms · 内存 −97.9%</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>整体架构前后对比（7 层 Actor/KV 间接地狱 → 4 层严格 28 包 DAG）</h2>
+        <span class="card-sub">绿色=新增 5 核心包 · 橙色=精简重构 21 包 · 灰色=红线零改动 7 包 · 红色虚线=整包删除 38 包</span>
+      </div>
+      <div class="svg-box">
+        <svg viewBox="0 0 920 432" width="920" height="432" role="img" aria-label="Go Runtime 架构前后对比图">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 1 2 L 8 5 L 1 8 z" fill="var(--muted-foreground, #64748b)"/>
+            </marker>
+          </defs>
+
+          <!-- Column Headings -->
+          <text x="16" y="24" font-size="13.5" font-weight="700" fill="var(--foreground, #0f172a)">变更前 · cb5fc22（66 包 / 61,773 行 / 162 路由）</text>
+          <text x="476" y="24" font-size="13.5" font-weight="700" fill="var(--foreground, #0f172a)">变更后 · 方案 B2（33 包 / 26,967 行 / 53 操作）</text>
+
+          <!-- LEFT COLUMN: BEFORE -->
+          <g transform="translate(16, 36)">
+            <rect x="0" y="0" width="428" height="58" rx="8" fill="var(--warning-surface, rgba(217,119,6,0.12))" stroke="var(--warning, #d97706)" stroke-width="1.5"/>
+            <text x="12" y="21" font-size="12.5" font-weight="700" fill="var(--warning, #b45309)">入口与协议层（162 操作 · 多重转发）</text>
+            <text x="12" y="40" font-size="11" fill="var(--muted-foreground, #475569)">httpapi + httpwire + runtimeapi + rpcParams 二次 JSON + @runtime-control</text>
+
+            <line x1="214" y1="60" x2="214" y2="75" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="78" width="428" height="106" rx="8" fill="var(--destructive-surface, rgba(220,38,38,0.1))" stroke="var(--destructive, #dc2626)" stroke-width="1.5" stroke-dasharray="6 4"/>
+            <text x="12" y="99" font-size="12.5" font-weight="700" fill="var(--destructive, #dc2626)">旧核心 Loop 与多层胶水（27 包 · −29,033 行全删）</text>
+            <text x="12" y="119" font-size="11" fill="var(--muted-foreground, #475569)">inf/actor（每消息 LoadSnapshot）+ decision（9,210L / 7 互注 flow）</text>
+            <text x="12" y="137" font-size="11" fill="var(--muted-foreground, #475569)">execution（5,315L）+ runtime（4,531L）+ application/effect（3,211L）</text>
+            <text x="12" y="155" font-size="11" fill="var(--muted-foreground, #475569)">inf/sqlite（1,843L）+ durable/* + domain/* + query + predicate + control</text>
+            <text x="12" y="173" font-size="11" fill="var(--muted-foreground, #475569)">59 种 RecordKind / 370 处 Unmarshal / ProjectEvents 事后 diff</text>
+
+            <line x1="214" y1="186" x2="214" y2="201" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="204" width="428" height="72" rx="8" fill="var(--destructive-surface, rgba(220,38,38,0.1))" stroke="var(--destructive, #dc2626)" stroke-width="1.5" stroke-dasharray="6 4"/>
+            <text x="12" y="225" font-size="12.5" font-weight="700" fill="var(--destructive, #dc2626)">非 MyGo 死切片（11 包 · −6,032 行全删）</text>
+            <text x="12" y="244" font-size="11" fill="var(--muted-foreground, #475569)">query/observation（2,063L）+ goal 4包（2,624L）+ executionpolicy</text>
+            <text x="12" y="262" font-size="11" fill="var(--muted-foreground, #475569)">contentjob + legacyarchive + relay + observationcache + backgroundtask</text>
+
+            <line x1="214" y1="278" x2="214" y2="293" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="296" width="428" height="86" rx="8" fill="var(--warning-surface, rgba(217,119,6,0.12))" stroke="var(--warning, #d97706)" stroke-width="1.5"/>
+            <text x="12" y="317" font-size="12.5" font-weight="700" fill="var(--warning, #b45309)">重型本地适配器（13,632L）+ 能力与红线包</text>
+            <text x="12" y="336" font-size="11" fill="var(--muted-foreground, #475569)">workspacefiles（3,767L 含 snapshot/branch/merge）+ localconfig（4,043L）</text>
+            <text x="12" y="354" font-size="11" fill="var(--muted-foreground, #475569)">localinputs（3,354L）+ localskills（2,468L）+ contract + tool</text>
+            <text x="12" y="372" font-size="11" fill="var(--muted-foreground, #475569)">红线能力：model(3,217L) · compaction(1,263L) · tokenizer · prompt</text>
+          </g>
+
+          <!-- CENTER BRIDGE ARROW -->
+          <path d="M 450 218 L 468 218" stroke="var(--success, #059669)" stroke-width="2.2" marker-end="url(#arr)"/>
+
+          <!-- RIGHT COLUMN: AFTER -->
+          <g transform="translate(476, 36)">
+            <rect x="0" y="0" width="428" height="58" rx="8" fill="var(--warning-surface, rgba(217,119,6,0.12))" stroke="var(--warning, #d97706)" stroke-width="1.5"/>
+            <text x="12" y="21" font-size="12.5" font-weight="700" fill="var(--warning, #b45309)">L4-http · 直连入口（53 ops / 50 路径 · 零 rpcParams）</text>
+            <text x="12" y="40" font-size="11" fill="var(--muted-foreground, #475569)">httpapi(2,080L) + httpwire(209L) + bootstrap(327L) + api(18L)</text>
+
+            <line x1="214" y1="60" x2="214" y2="75" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="78" width="428" height="72" rx="8" fill="rgba(16,185,129,0.12)" stroke="var(--success, #059669)" stroke-width="1.5"/>
+            <text x="12" y="99" font-size="12.5" font-weight="700" fill="var(--success, #059669)">L2-loop &amp; L3-views · 串行引擎与只读投影（+2,624L）</text>
+            <text x="12" y="118" font-size="11" fill="var(--muted-foreground, #475569)">internal/loop(1,678L)：per-threadID Engine.Do + JobRunner + LiveHub</text>
+            <text x="12" y="136" font-size="11" fill="var(--muted-foreground, #475569)">internal/views(946L)：HTTP 投影 + RunTrace（GO-ARCH-12 只读隔离）</text>
+
+            <line x1="214" y1="152" x2="214" y2="167" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="170" width="428" height="72" rx="8" fill="rgba(16,185,129,0.12)" stroke="var(--success, #059669)" stroke-width="1.5"/>
+            <text x="12" y="191" font-size="12.5" font-weight="700" fill="var(--success, #059669)">L1-thread &amp; L1b-ctxbuild · 纯状态机与上下文（+4,426L）</text>
+            <text x="12" y="210" font-size="11" fill="var(--muted-foreground, #475569)">internal/thread(3,358L)：单 State 聚合 + 纯 Apply + 截断式 Clone()</text>
+            <text x="12" y="228" font-size="11" fill="var(--muted-foreground, #475569)">internal/ctxbuild(1,068L)：统一 assembleTools + 70%/90% 自动压缩</text>
+
+            <line x1="214" y1="244" x2="214" y2="259" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="262" width="428" height="54" rx="8" fill="rgba(16,185,129,0.12)" stroke="var(--success, #059669)" stroke-width="1.5"/>
+            <text x="12" y="282" font-size="12.5" font-weight="700" fill="var(--success, #059669)">L0-store · Schema 8 复用与就地折叠（+1,675L）</text>
+            <text x="12" y="301" font-size="11" fill="var(--muted-foreground, #475569)">零 DDL 变更 · 单事务提交聚合/回执/事件 · MigrateAllLegacyV8</text>
+
+            <line x1="214" y1="318" x2="214" y2="331" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="0" y="334" width="428" height="48" rx="8" fill="var(--card, #ffffff)" stroke="var(--border, #94a3b8)" stroke-width="1.5"/>
+            <text x="12" y="354" font-size="12" font-weight="700" fill="var(--foreground, #0f172a)">L5-local 瘦身适配器（6,432L, −52.8%）+ 红线未改包</text>
+            <text x="12" y="372" font-size="11" fill="var(--muted-foreground, #475569)">local-only · 留 loadAgent / read_attachment · model/compaction/tool 红线原样保留</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>短事务提交边界 &amp; SIGKILL 崩溃防重放流程</h2>
+        <span class="card-sub">输入 3 跳+2×10ms 轮询 → 1 次短事务（0.49ms）；非幂等模型/工具先写 <code>dispatched + process_epoch</code> 再出网</span>
+      </div>
+      <div class="svg-box">
+        <svg viewBox="0 0 920 218" width="920" height="218" role="img" aria-label="短事务提交与崩溃恢复流程图">
+          <!-- Row 1: Normal Flow -->
+          <text x="14" y="20" font-size="12" font-weight="700" fill="var(--primary, #0f766e)">正常主链路（4 次短事务完成单工具 Turn，零轮询）</text>
+          <g transform="translate(14, 30)">
+            <rect x="0" y="0" width="196" height="62" rx="8" fill="var(--accent-surface, rgba(15,118,110,0.12))" stroke="var(--primary, #0f766e)" stroke-width="1.3"/>
+            <text x="10" y="20" font-size="11.5" font-weight="700" fill="var(--primary, #0f766e)">Tx 1 · SubmitInput</text>
+            <text x="10" y="37" font-size="10.5" fill="var(--muted-foreground, #475569)">1 次提交聚合/回执/消息/事件</text>
+            <text x="10" y="52" font-size="10.5" fill="var(--muted-foreground, #475569)">立即 202 (0.49ms) · 同键异载 409</text>
+
+            <line x1="198" y1="31" x2="226" y2="31" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="230" y="0" width="212" height="62" rx="8" fill="var(--accent-surface, rgba(15,118,110,0.12))" stroke="var(--primary, #0f766e)" stroke-width="1.3"/>
+            <text x="240" y="20" font-size="11.5" font-weight="700" fill="var(--primary, #0f766e)">Tx 2 · ModelDispatched → 流式</text>
+            <text x="240" y="37" font-size="10.5" fill="var(--muted-foreground, #475569)">先落盘 dispatched + epoch</text>
+            <text x="240" y="52" font-size="10.5" fill="var(--muted-foreground, #475569)">事务外推 WS/SSE 增量帧</text>
+
+            <line x1="444" y1="31" x2="472" y2="31" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="476" y="0" width="206" height="62" rx="8" fill="var(--accent-surface, rgba(15,118,110,0.12))" stroke="var(--primary, #0f766e)" stroke-width="1.3"/>
+            <text x="486" y="20" font-size="11.5" font-weight="700" fill="var(--primary, #0f766e)">Tx 3 · ToolDispatched → local</text>
+            <text x="486" y="37" font-size="10.5" fill="var(--muted-foreground, #475569)">CheckToolAllowed 硬鉴权</text>
+            <text x="486" y="52" font-size="10.5" fill="var(--muted-foreground, #475569)">事务外执行并抓前后文件快照</text>
+
+            <line x1="684" y1="31" x2="712" y2="31" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="716" y="0" width="176" height="62" rx="8" fill="var(--accent-surface, rgba(15,118,110,0.12))" stroke="var(--primary, #0f766e)" stroke-width="1.3"/>
+            <text x="726" y="20" font-size="11.5" font-weight="700" fill="var(--primary, #0f766e)">Tx 4 · Turn/Run 终态</text>
+            <text x="726" y="37" font-size="10.5" fill="var(--muted-foreground, #475569)">写终稿消息、公开事件</text>
+            <text x="726" y="52" font-size="10.5" fill="var(--muted-foreground, #475569)">与 RunTrace 事实</text>
+          </g>
+
+          <!-- Row 2: Crash Recovery -->
+          <text x="14" y="118" font-size="12" font-weight="700" fill="var(--destructive, #dc2626)">崩溃恢复（SIGKILL 后重启 · Engine.Recover 按持久化状态分流）</text>
+          <g transform="translate(14, 128)">
+            <rect x="0" y="0" width="278" height="72" rx="8" fill="var(--card, #ffffff)" stroke="var(--border, #94a3b8)" stroke-width="1.3"/>
+            <text x="10" y="21" font-size="11.5" font-weight="700" fill="var(--foreground, #0f172a)">启动：MigrateAllLegacyV8 + ListOpenJobs</text>
+            <text x="10" y="39" font-size="10.5" fill="var(--muted-foreground, #475569)">一次性折叠存量 v8 多表记录（保留 instanceId）</text>
+            <text x="10" y="56" font-size="10.5" fill="var(--muted-foreground, #475569)">核对未关闭 Job 状态与原 process_epoch</text>
+
+            <line x1="280" y1="36" x2="314" y2="36" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="318" y="0" width="244" height="72" rx="8" fill="var(--warning-surface, rgba(217,119,6,0.12))" stroke="var(--warning, #d97706)" stroke-width="1.3"/>
+            <text x="328" y="21" font-size="11.5" font-weight="700" fill="var(--warning, #b45309)">分支 A：ready 或 Replayable=true</text>
+            <text x="328" y="39" font-size="10.5" fill="var(--muted-foreground, #475569)">尚未发生外部副作用（或幂等文件结算）</text>
+            <text x="328" y="56" font-size="10.5" fill="var(--muted-foreground, #475569)">清理旧 epoch claim 并安全重新调度</text>
+
+            <line x1="564" y1="36" x2="594" y2="36" stroke="var(--muted-foreground, #64748b)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="598" y="0" width="294" height="72" rx="8" fill="var(--destructive-surface, rgba(220,38,38,0.12))" stroke="var(--destructive, #dc2626)" stroke-width="1.5"/>
+            <text x="608" y="21" font-size="11.5" font-weight="700" fill="var(--destructive, #dc2626)">分支 B：dispatched &amp;&amp; !Replayable → unknown</text>
+            <text x="608" y="39" font-size="10.5" fill="var(--muted-foreground, #475569)">提交 CmdRecoverUnknown 终结对应 Run</text>
+            <text x="608" y="56" font-size="10.5" fill="var(--destructive, #dc2626)">严禁自动重放 · F09 实测 mock 总调用 = 1</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>实现期偏差核对表（均已同步回写至 <code>README.md</code>）</h2>
+        <span class="card-sub">按方案 B2 落地，共 3 处有据可查的合理微调</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>编号</th><th>原方案约定</th><th>实际实现调整</th><th>原因与影响</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>D01</code></td>
+              <td>路由初估收拢至 ~45 条</td>
+              <td>实际保留 <b>53 个 <code>operationId</code> / 50 条路径</b></td>
+              <td>显式保留崩溃恢复闭环（<code>listExecutions</code> / <code>verifyExecution</code> / <code>resumeThread</code>）、MCP 探针（<code>checkLocalMcp</code>）与委派取消（<code>cancelDelegation</code>）</td>
+            </tr>
+            <tr>
+              <td><code>D02</code></td>
+              <td>删除全部旧 <code>internal/predicate/*</code></td>
+              <td>保留叶子包 <code>internal/predicate/workspacepath</code>（16 行）</td>
+              <td>供 <code>internal/tool</code> 与 <code>internal/adapter/workspacefiles</code> 共用相对路径安全规范化，避免重复拷贝安全逻辑</td>
+            </tr>
+            <tr>
+              <td><code>D03</code></td>
+              <td>仅列出迁移 <code>verify-mygo-plugins</code> 的 <code>F09</code></td>
+              <td>同步迁移 <code>F09</code> 与 <code>F14</code></td>
+              <td>旧 <code>F14</code> 直接查 SQLite 旧 <code>records.kind</code>，折叠为 <code>thread_state</code> 后改为断言公开 HTTP/Trace 契约</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PANEL 2: PACKAGE CENSUS ==================== -->
+  <section class="mg-panel" id="panel-packages">
+    <div class="mg-section-banner">2. 全量包维度变更明细（66 旧包 → 33 新包 + 跨仓联动）</div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>全量 71 个 Go 包 + 7 个跨仓区域逐项变更台账</h2>
+        <span class="card-sub">总账恒等校验：<code>61,773 = 35,065(删38) + 25,832(改21旧) + 876(未改7)</code> → <code>26,967 = 8,725(增5) + 17,366(改21新) + 876(未改7)</code></span>
+      </div>
+
+      <div class="filter-bar">
+        <div class="filter-pills" id="pkgFilters">
+          <button class="fpill active" type="button" data-cat="all">全部 (78)</button>
+          <button class="fpill" type="button" data-cat="add">新增核心包 (5 · +8,725L)</button>
+          <button class="fpill" type="button" data-cat="mod">重构精简包 (21 · −8,466L)</button>
+          <button class="fpill" type="button" data-cat="del">整包删除 (38 · −35,065L)</button>
+          <button class="fpill" type="button" data-cat="same">红线零改动 (7 · 876L)</button>
+          <button class="fpill" type="button" data-cat="cross">跨仓非 Go 联动 (7)</button>
+        </div>
+        <input class="search-input" id="pkgSearch" type="search" placeholder="筛选包名或关键词，如 store / goal / local..." aria-label="筛选包名">
+      </div>
+
+      <div class="table-wrap">
+        <table id="pkgTable">
+          <thead>
+            <tr>
+              <th>分类</th>
+              <th>包路径 / 模块</th>
+              <th class="num">旧（文件/行）</th>
+              <th class="num">新（文件/行）</th>
+              <th class="num">行数净变</th>
+              <th>改动内容与架构意图</th>
+            </tr>
+          </thead>
+          <tbody id="pkgTbody"></tbody>
+        </table>
+      </div>
+      <div class="card-sub" id="pkgCount"></div>
+    </div>
+  </section>
+
+  <!-- ==================== PANEL 3: CODE WALKTHROUGH ==================== -->
+  <section class="mg-panel" id="panel-code">
+    <div class="mg-section-banner">3. 按业务链路的核心代码导读（重点审阅）</div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>关键代码导读（点击右侧业务链路卡片，左侧自动切换并定位高亮真实源码）</h2>
+        <span class="card-sub">全部摘录自最终工作树真实生产代码，保留精确行号与 <code>INVARIANT</code> / <code>SAFETY</code> 标记</span>
+      </div>
+      <div class="split-diff">
+        <div class="code-pane">
+          <div class="code-tabs" id="codeTabs"></div>
+          <div class="code-scroll" id="codeScroll"></div>
+        </div>
+        <div class="chain-pane" id="chainPane"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PANEL 4: PERFORMANCE & VERIFICATION LOGS ==================== -->
+  <section class="mg-panel" id="panel-verify">
+    <div class="mg-section-banner">4. 改动验证映射、性能前后对照与实际运行日志证明</div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>核心性能对比：变更前基线 (<code>cb5fc22</code>) vs 变更后实测 (<code>npm run check:perf</code>)</h2>
+        <span class="card-sub">darwin/arm64 · go1.27.4 · <b>0 failed, 0 warned</b>（橙色半透明为旧基线 100%，绿色为新架构占比）</span>
+      </div>
+      <div class="perf-bars" id="perfBars"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>架构 / 包维度改动 → 正确性验证映射矩阵</h2>
+        <span class="card-sub">严守 <code>X-TEST-01</code>，全部使用真实编译二进制执行端到端黑盒验收与静态架构门禁</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>重构改动领域</th><th>对应验证载体</th><th>验证的核心正确性</th><th>实测状态</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>28 生产包 DAG、封装、生成物、可读性、双端编译</td>
+              <td><code>npm test</code> (13 门禁) + <code>check:changed</code></td>
+              <td><code>GO-ARCH-01..12</code> 零违规、<code>thread.Tx</code> 唯一构造、138 手写 Go 0 可读性违规、53 路由 &amp; Schema 8 生成物同步、Go/TS 编译与 <code>vet</code></td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>新核心 <code>thread</code>+<code>loop</code>+<code>store</code> 主链路与流式协议</td>
+              <td><code>verify.mjs</code> <b>F01–F03</b> + <code>test:mygo-behavior</code></td>
+              <td>202 幂等与异载 409、WS 三类增量帧、审批/问答/补件 Wait、Steer 下一 Turn、Stop 进 <code>cancelled</code>、SSE 回放、乐观锁 409、<code>410 CURSOR_EXPIRED</code></td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>4 本地适配器瘦身 + <code>ThreadScope</code> 工具隔离</td>
+              <td><code>verify.mjs</code> <b>F04–F07</b> + <code>test:mygo-plugins</code> + <code>test:mygo-bot-mcp</code></td>
+              <td><code>local</code> 前后快照 diff、大文本 <code>on_demand</code> 经 <code>read_attachment</code> 读取且越权被拒、技能冻结与 <code>skill_evidence</code>、隔离模型强行调用 <code>bash</code> 被硬拒绝</td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>子任务委派与 <code>views</code> Run Trace</td>
+              <td><code>verify.mjs</code> <b>F08</b> + <code>test:mygo-bot-trace</code></td>
+              <td>委派列表/详情/子会话一致、Delivery <code>Incorporated→Processed</code> 收敛、Trace 完整保留 <code>model_attempt</code>（37/11 token 与起止时间）</td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>事务外 <code>dispatched</code> 崩溃恢复与 <code>unknown</code> 防重放</td>
+              <td><code>verify.mjs</code> <b>F09</b> + <code>test:mygo-bots</code> F15/F18 + <code>test:mygo-bot-trace</code> F09</td>
+              <td>真实 <code>SIGKILL</code> 硬杀重启：Run 终结、执行标 <code>unknown</code>、mock 外部总调用次数严格等于 <b>1</b>（零自动重放），核验后原线程可继续</td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>Schema 8 旧库折叠与跨存储 Purge</td>
+              <td><code>verify.mjs</code> <b>F10–F11</b> + <code>workspace-verify --backend go</code></td>
+              <td>旧库重启固定 <code>instanceId</code> 不变、旧历史可读可续聊；归档后双次 Purge 幂等 404，邻线程与项目文件完好</td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>代码量 ≥ 50% 净减与退役路由 404</td>
+              <td><code>verify.mjs</code> <b>F12</b></td>
+              <td>全量 Go <code>26,967 / 30,886</code>（−56.35%）、手写生产 Go <code>25,941 / 30,271</code>（−57.15%），7 条退役路由全返 404</td>
+              <td><span class="badge b-pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>mygo-workspace</code> 零回归 &amp; 独立评审</td>
+              <td><code>check:mygo</code> + 5 套 MyGo 行为套件 (57/57) + 两轮跨家族 <code>pstack-thermos</code></td>
+              <td>Desktop、OKR Plugin、Super Agent Bots、Bot Trace、Bot MCP 零源码改动全绿；检出并修复 1 P0 + 6 P1 + 4 P2 + 6 边界缺口</td>
+              <td><span class="badge b-pass">57/57 PASS</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>实际运行日志与结果证明（最终工作树单次串联实跑 · 耗时 2m33s · <code>exit 0</code>）</h2>
+        <span class="card-sub">切换标签查看各环节逐字原始输出；离线报告已落盘至 <code>docs/requirements/go-runtime-loop-slim/report/index.html</code> (Round 001)</span>
+      </div>
+      <div class="log-tabs">
+        <div class="filter-pills" id="logTabBtns">
+          <button class="fpill active" type="button" data-log="f01">F01–F12 功能验收 (12/12)</button>
+          <button class="fpill" type="button" data-log="ci">npm test (13 门禁) + check:changed</button>
+          <button class="fpill" type="button" data-log="perf">check:perf 全量指标</button>
+          <button class="fpill" type="button" data-log="mygo">MyGo 5 套回归 (57/57) + workspace-verify</button>
+          <button class="fpill" type="button" data-log="thermos">pstack-thermos 两轮评审修复</button>
+        </div>
+        <button class="copy-btn" id="copyLogBtn" type="button">复制当前日志</button>
+      </div>
+
+      <div class="log-pane active" data-log="f01">
+        <div class="table-wrap" style="margin-bottom:10px">
+          <table>
+            <thead><tr><th>Case</th><th>目标</th><th>场景</th><th class="num">耗时</th><th>实测输出（<code>actual</code>）</th><th>状态</th></tr></thead>
+            <tbody id="f01Tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="log-pane" data-log="ci"><pre class="log-pre" id="log-ci"></pre></div>
+      <div class="log-pane" data-log="perf"><pre class="log-pre" id="log-perf"></pre></div>
+      <div class="log-pane" data-log="mygo"><pre class="log-pre" id="log-mygo"></pre></div>
+      <div class="log-pane" data-log="thermos"><pre class="log-pre" id="log-thermos"></pre></div>
+    </div>
+  </section>
+
+  <!-- ==================== PANEL 5: REGRESSION POOL & MERGE ==================== -->
+  <section class="mg-panel" id="panel-merge">
+    <div class="mg-section-banner">5. 回归池沉淀建议、未覆盖说明与合入草稿</div>
+
+    <div class="callout">
+      <b>Stage 4 人工确认门（Gate 2）</b>：按 <code>pstack-playbook</code> 规范，本报告产出前未擅自迁移回归脚本、未执行 <code>git commit</code> 或 <code>git merge</code>。等你确认需要迁入 <code>tools/scripts/behavior/</code> 的 Case 范围及合并方式后，再执行后续动作。
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>回归池沉淀建议（针对 <code>docs/requirements/go-runtime-loop-slim/verify.mjs</code>）</h2>
+        <span class="card-sub">建议 10 条长期迁入 <code>tools/scripts/behavior/</code>，2 条随需求留档</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Case</th><th>场景</th><th>建议处置</th><th>理由</th></tr></thead>
+          <tbody id="regTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>未覆盖范围与透明披露</h2>
+      </div>
+      <div class="callout warn">
+        1. <code>tools/scripts/verify-deepseek-live.mjs</code>：已迁移至新协议/路由并通过语法检查，但未发起真实付费 DeepSeek 外网模型调用。<br>
+        2. <code>go -C tools run ./cmd/workspace-verify --backend desktop</code>：存在基线既有的无关失配（<code>desktop.go</code> 断言旧 <code>history.sqlite3</code> v9，当前 <code>mygo-workspace</code> 已升级至 v13），因严守零改动 <code>mygo-workspace/</code> 未触碰该测试。<br>
+        3. <code>npm run check:mygo-ui</code>：本次零修改桌面端 UI 与前端资源，未重复截图比对。<br>
+        4. 模型路由降级说明：因 <code>codex</code> 达到配额上限（Dec 14th, 2026），按 <code>t3-routing.md</code> §3.2 编码降级至主模型，跨家族独立评审由 Claude Opus 5.5 与 Gemini 4 Carbon 承担并闭环（无未解除的 <code>BLOCKED: independent review</code>）。
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>建议的 Commit / PR 说明草稿（确认后使用）</h2>
+        <button class="copy-btn" id="copyCommitBtn" type="button">复制草稿</button>
+      </div>
+      <pre class="log-pre" id="commitDraft"></pre>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(() => {
+  // ===== 1. EXACT PACKAGE CENSUS DATA (from git ls-tree cb5fc22 vs HEAD) =====
+  const PKGS = [
+    // Added (5)
+    ['add', 'internal/thread', '—', '6f / 3,358L', '+3,358', 'L1-thread 纯领域聚合状态机：单一强类型 State、纯 Apply 直出事件、CheckToolAllowed 双层安全拦截、RunCancelling、DelegationDelivery 收敛、截断式 State.Clone()'],
+    ['add', 'internal/loop', '—', '5f / 1,678L', '+1,678', 'L2-loop 串行执行引擎：per-threadID Engine.Do（单短事务提交，失败即 evictSelf）、JobRunner 事务外执行与 dispatched+process_epoch 先落盘、Recover 转 unknown、LiveHub 流式缓冲'],
+    ['add', 'internal/store', '—', '5f / 1,675L', '+1,675', 'L0-store Schema 8 零 DDL 复用存储：单事务原子写 thread_state/message/effects/command_receipts/events/@counters、MigrateAllLegacyV8 启动一次性折叠、三段式 ThreadPurge'],
+    ['add', 'internal/ctxbuild', '—', '5f / 1,068L', '+1,068', 'L1b-ctxbuild 统一上下文与压缩：assembleTools 共用于预览与运行（含 subagent_start 目录与 read_attachment）、ThreadScope 过滤、附件/技能注入、70%/90% 自动压缩'],
+    ['add', 'internal/views', '—', '3f / 946L', '+946', 'L3-views 只读 HTTP 投影与 RunTrace：直读 State 投影全部公开视图与 model_attempt/skill_evidence/tool_invocation/delegation，受 GO-ARCH-12 隔离'],
+
+    // Modified (21)
+    ['mod', 'internal/adapter/workspacefiles', '15f / 3,767L', '4f / 1,249L', '−2,518', '删除 snapshot 隔离模式、branch/merge/transfer/import/rollback/apply/git 探针；保留 local 根锁、Run 前后快照 diff、PublishContent、thread_purge 与 objectUsage/checkedFileReceipt'],
+    ['mod', 'internal/adapter/localconfig', '14f / 4,043L', '6f / 2,374L', '−1,669', '删除 managed_receipts、managed workspace、旧 TS 多文件迁移、modelHistory 与凭据 check/revoke；拆为 6 文件；保留 loadAgent(serving-config.json)、settings/credentials/MCP/workspaces'],
+    ['mod', 'internal/adapter/localskills', '8f / 2,468L', '5f / 905L', '−1,563', '删除全部 13 条 SkillInstallations 与 9 条未用 SkillSources 路由；保留 MyGo 使用的 6 条源/目录路由、安全审查与 FreezeReviewed/ReadFrozen'],
+    ['mod', 'internal/adapter/localinputs', '12f / 3,354L', '5f / 1,904L', '−1,450', '删除 9 条未用附件路由、legacy.go 与 docx；拆为 5 文件；保留 4 条附件/预览路由、PDF/图片/文本冻结、AGENTS.md、thread_purge 与带 Grants 越权校验的 read_attachment'],
+    ['mod', 'internal/contract', '17f / 1,316L', '11f / 544L', '−772', '清理 Goal / BackgroundTask / Schedule / ExecutionScope 与已退役公开状态/事件/错误枚举'],
+    ['mod', 'api', '5f / 380L', '2f / 18L', '−362', '删除 goal_requests.go、background_requests.go 与零引用 *Params；重生成 storage-schema.json 并刷新 api/surface.txt'],
+    ['mod', 'internal/tool', '15f / 2,338L', '14f / 1,999L', '−339', '删除 task_output.go(300L) 与 remote.go(16L)，新增有界 shell_capture.go，内联 PathAccess/Resources 消除 dispatch；完整保留安全 Prepare 路径预检、进程组杀伤与 ContentHash'],
+    ['mod', 'internal/adapter/httpwire', '4f / 325L', '4f / 209L', '−116', '由 generate:http-runtime 重新生成 routes.gen.go 与 runtime_contract.gen.json（162 → 53 操作）'],
+    ['mod', 'perf/service', '2f / 642L', '2f / 559L', '−83', '迁移 6 条核心服务性能旅程至方案 B2 store/loop；退役 background.promotion 与 goal.round'],
+    ['mod', 'internal/bootstrap', '4f / 403L', '4f / 327L', '−76', '去除旧 Actor/Control/Goal/ObservationCache 胶水，直连装配 store + 4 本地服务 + ctxbuild + loop.Engine + httpapi + localrpc'],
+    ['mod', 'perf/runtime', '2f / 250L', '2f / 222L', '−28', '迁移运行时性能基准至 loop.Engine 与 store.Store'],
+    ['mod', 'internal', '1f / 31L', '1f / 19L', '−12', '同步顶层包导航 doc.go 至方案 B2 分层拓扑'],
+    ['mod', 'internal/inf/localrpc', '2f / 134L', '2f / 125L', '−9', '移除未使用 listener 字段（清零 STRUCT-09），保留 UDS core.sock 监听'],
+    ['mod', 'internal/inf', '1f / 12L', '1f / 6L', '−6', '同步 internal/inf/doc.go 导航列表'],
+    ['mod', 'cmd/super-agent-runtime', '2f / 70L', '2f / 65L', '−5', '启动入口轻微清理，保持全部 CLI 参数与信号语义不变'],
+    ['mod', 'internal/adapter', '1f / 7L', '1f / 6L', '−1', '同步 internal/adapter/doc.go 导航列表'],
+    ['mod', 'internal/compaction', '9f / 1,263L', '9f / 1,263L', '0', '核心切点与摘要算法零改动，仅更新 doc.go 两行注释'],
+    ['mod', 'internal/model', '14f / 3,217L', '14f / 3,217L', '0', '双线格式兼容、FitOutput、RebindHistory 零改动，仅更新 doc.go 两行注释'],
+    ['mod', 'perf/state', '1f / 72L', '1f / 95L', '+23', '重写 decision.long_history.100/1000 为真实 State.Clone() + Apply(ModelCompleted) 热路径基准'],
+    ['mod', 'internal/inf/localfile', '4f / 96L', '5f / 180L', '+84', '吸收 UTF-16 Canonical JSON 编码辅助（替代已删 internal/jsoncompat）'],
+    ['mod', 'internal/adapter/httpapi', '12f / 1,644L', '11f / 2,080L', '+436', '删除 logs.go 与退役路由；吸收原 runtimeapi/runtime/invoke 强类型命令解码直连 Engine/Store/Views；保留 WS/SSE/CURSOR_EXPIRED/delegationsV1:true/5步 purge'],
+
+    // Deleted (38): 27 old core + 11 non-MyGo
+    ['del', 'internal/application/decision', '44f / 9,210L', '—', '−9,210', '[旧核心] 7 个互注 flow + 370 处 Unmarshal + ProjectEvents 事后 diff → 由 internal/thread 替代'],
+    ['del', 'internal/execution', '51f / 5,315L', '—', '−5,315', '[旧核心] 25 种 Effect 调度与处理器 → 由 internal/loop(JobRunner) + internal/ctxbuild 替代'],
+    ['del', 'internal/runtime', '36f / 4,531L', '—', '−4,531', '[旧核心] rpcParams 内部 JSON 跳转与 10ms 输入轮询 → 由 httpapi 直调 loop.Engine 替代'],
+    ['del', 'internal/application/effect', '28f / 3,211L', '—', '−3,211', '[旧核心] Effect 生命周期中介层 → 并入 internal/thread 与 internal/loop'],
+    ['del', 'internal/query/observation', '11f / 2,063L', '—', '−2,063', '[非 MyGo] 移除 metrics/cohort/usage/tool_metrics/graph/task-tree；RunTrace 已并入 internal/views'],
+    ['del', 'internal/inf/sqlite', '13f / 1,843L', '—', '−1,843', '[旧核心] 通用 KV Record/Inbox SQLite 仓储 → 由 internal/store 复用 Schema 8 替代'],
+    ['del', 'internal/application/goal', '12f / 1,032L', '—', '−1,032', '[非 MyGo] Goal 编排子域退役（MyGo 零引用）'],
+    ['del', 'internal/adapter/goalruntime', '7f / 880L', '—', '−880', '[非 MyGo] Goal 运行时适配器退役'],
+    ['del', 'internal/durable/document', '11f / 823L', '—', '−823', '[旧核心] 无类型 KV 文档抽象 → 由 internal/thread 强类型 State 替代'],
+    ['del', 'internal/query', '5f / 745L', '—', '−745', '[旧核心] 通用文档读投影 → 由 internal/views 替代'],
+    ['del', 'internal/domain/goal', '6f / 623L', '—', '−623', '[非 MyGo] Goal 领域模型退役'],
+    ['del', 'internal/predicate', '10f / 588L', '—', '−588', '[旧核心] 无类型记录断言 → 内联为 thread 强类型方法（保留 workspacepath 子包）'],
+    ['del', 'internal/executionpolicy', '4f / 472L', '—', '−472', '[非 MyGo] 仅旧 Goal/Background 策略使用，退役'],
+    ['del', 'internal/durable', '7f / 468L', '—', '−468', '[旧核心] CommitBatch / 59 RecordKind / 98 MsgKind 底座 → 由 thread.Tx + store 替代'],
+    ['del', 'internal/inf/resource', '2f / 441L', '—', '−441', '[旧核心] 旧 Actor 资源生命周期包装 → 由 loop.Engine + JobRunner 替代'],
+    ['del', 'internal/adapter/contentjob', '2f / 350L', '—', '−350', '[非 MyGo] 旧内容异步任务适配器退役'],
+    ['del', 'internal/inf/actor', '2f / 272L', '—', '−272', '[旧核心] 每消息全量 LoadSnapshot 的通用 Actor → 由 per-threadID threadLoop 替代'],
+    ['del', 'internal/control', '2f / 260L', '—', '−260', '[旧核心] @runtime-control 跨路由 ID 协调 → 由 store 同事务 @counters 替代'],
+    ['del', 'internal/inf/legacyarchive', '2f / 258L', '—', '−258', '[非 MyGo] TS 时代远古归档导入器，方案 Q03 明确移除'],
+    ['del', 'internal/domain/execution', '2f / 205L', '—', '−205', '[旧核心] 旧执行域碎片类型 → 并入 internal/thread'],
+    ['del', 'internal/adapter/runtimeapi', '2f / 145L', '—', '−145', '[旧核心] 仅转发包装层 → 消除，httpapi 直连 loop.Engine'],
+    ['del', 'internal/inf/relay', '2f / 142L', '—', '−142', '[非 MyGo] 未用事件中继包退役'],
+    ['del', 'internal/application/state', '2f / 135L', '—', '−135', '[旧核心] 旧状态读胶水 → 由 internal/store 替代'],
+    ['del', 'internal/domain/thread', '2f / 133L', '—', '−133', '[旧核心] 旧 Thread 域碎片 → 并入 internal/thread'],
+    ['del', 'internal/durable/valuecopy', '2f / 127L', '—', '−127', '[旧核心] 反射/JSON 慢拷贝 → 由 State.Clone() 强类型拷贝替代'],
+    ['del', 'internal/durable/stateview', '3f / 122L', '—', '−122', '[旧核心] 四层视图拷贝之一 → 消除，由 State + views 替代'],
+    ['del', 'internal/inf/livebuffer', '2f / 95L', '—', '−95', '[旧核心] 旧流式缓冲 → 并入 internal/loop/live.go'],
+    ['del', 'internal/predicate/goal', '3f / 89L', '—', '−89', '[非 MyGo] Goal 断言包退役'],
+    ['del', 'internal/jsoncompat', '2f / 87L', '—', '−87', '[旧核心] UTF-16 规范化 → 迁入 internal/inf/localfile'],
+    ['del', 'internal/inf/observationcache', '2f / 82L', '—', '−82', '[非 MyGo] 观察查询缓存退役（RunTrace 直读聚合）'],
+    ['del', 'internal/domain/conversation', '2f / 60L', '—', '−60', '[旧核心] 旧 Conversation 碎片 → 并入 internal/thread'],
+    ['del', 'internal/domain/delegation', '2f / 60L', '—', '−60', '[旧核心] 旧 Delegation 碎片 → 并入 internal/thread'],
+    ['del', 'internal/live', '2f / 58L', '—', '−58', '[旧核心] 旧 live 帧类型接口 → 并入 internal/loop/live.go'],
+    ['del', 'internal/dispatch', '2f / 56L', '—', '−56', '[旧核心] 工具路径/资源接口中转 → 内联至 internal/tool 与 internal/thread'],
+    ['del', 'internal/domain/backgroundtask', '2f / 41L', '—', '−41', '[非 MyGo] 后台 Shell/Monitor/Schedule 域类型退役'],
+    ['del', 'internal/domain/input', '2f / 22L', '—', '−22', '[旧核心] 旧 Input 碎片 → 并入 internal/thread'],
+    ['del', 'internal/application', '1f / 11L', '—', '−11', '[旧核心] 空壳导航包移除'],
+    ['del', 'internal/domain', '1f / 10L', '—', '−10', '[旧核心] 空壳导航包移除'],
+
+    // Unchanged (7)
+    ['same', 'internal/tokenizer', '5f / 510L', '5f / 510L', '0', 'Token 估算核心，红线零改动'],
+    ['same', 'internal/prompt', '3f / 241L', '3f / 241L', '0', '系统提示词与引导模板，红线零改动'],
+    ['same', 'internal/inf/filelock', '4f / 45L', '4f / 45L', '0', '进程间文件锁，红线零改动'],
+    ['same', 'perf/perfkit', '2f / 43L', '2f / 43L', '0', '性能测试框架底座，零改动'],
+    ['same', '.（根包 doc.go）', '1f / 16L', '1f / 16L', '0', '模块根文档，零改动'],
+    ['same', 'internal/predicate/workspacepath', '2f / 16L', '2f / 16L', '0', '相对路径安全规范化叶子包，供 tool 与 workspacefiles 共用（偏差 D02）'],
+    ['same', 'perf（doc.go）', '1f / 5L', '1f / 5L', '0', '性能包根文档，零改动'],
+
+    // Cross-repo (7)
+    ['cross', 'packages/protocol', '—', '22 项改/删', 'IDL 162→53', 'OpenAPI IDL 裁剪至 53 ops / 50 paths；删 goals.ts / background-tasks.ts / skill-installations.ts 及退役错误码/特征开关'],
+    ['cross', 'packages/client', '—', '10 项改/删', 'SDK 同步', '删 goals.ts / background-tasks.ts / managed-workspaces.ts / skill-installations.ts 并同步 TS client'],
+    ['cross', 'scripts/check-go-boundaries.mjs', '—', '1 文件', '28 包 DAG', '更新 28 生产包白名单、显式 bootstrap 规则与 GO-ARCH-04 语义回归测试'],
+    ['cross', 'tools/', '—', '20 文件', '门禁/性能同步', '同步 archcheck(registry/ownership/contract/structs)、storageschema、rulecheck、rules/catalog.json、perf 场景与基线、verify-deepseek-live.mjs'],
+    ['cross', 'code-rule-check.html', '—', '1 文件', '自动生成', '由 generate-rule-catalog.mjs 自动同步 GO-ARCH-04/11/12 与 GO-STATE-03 说明'],
+    ['cross', 'docs/', '—', '9 项增/改', '文档与 F09/14', '新增 docs/requirements/go-runtime-loop-slim/ 全套文档；迁移 mygo-plugin-okr-schedule/verify.mjs F09+F14 脱离旧表/managed 依赖'],
+    ['cross', 'mygo-workspace/ & plugins/', '—', '0 文件', '0 改动', '严守零功能侵入红线：git diff -- mygo-workspace plugins 为空，57 条 MyGo 行为回归全绿'],
+  ];
+
+  const BADGE_MAP = {
+    add: ['b-add', '新增核心'],
+    mod: ['b-mod', '重构精简'],
+    del: ['b-del', '整包删除'],
+    same: ['b-same', '零改动'],
+    cross: ['b-cross', '跨仓联动'],
+  };
+
+  let activeCat = 'all';
+  const pkgTbody = document.getElementById('pkgTbody');
+  const pkgCount = document.getElementById('pkgCount');
+  const pkgSearch = document.getElementById('pkgSearch');
+
+  function renderPkgs() {
+    const q = pkgSearch.value.trim().toLowerCase();
+    const rows = PKGS.filter(([cat, name, , , , desc]) => {
+      if (activeCat !== 'all' && cat !== activeCat) return false;
+      if (q && !name.toLowerCase().includes(q) && !desc.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    pkgTbody.innerHTML = rows.map(([cat, name, oldS, newS, delta, desc]) => {
+      const [cls, label] = BADGE_MAP[cat];
+      return `<tr>
+        <td><span class="badge ${cls}">${label}</span></td>
+        <td><code>${name}</code></td>
+        <td class="num">${oldS}</td>
+        <td class="num">${newS}</td>
+        <td class="num"><b>${delta}</b></td>
+        <td>${desc}</td>
+      </tr>`;
+    }).join('');
+    pkgCount.textContent = `当前显示 ${rows.length} / ${PKGS.length} 条记录（Go 66 旧包 → 33 新包，含 7 项跨仓联动）。`;
+  }
+
+  document.getElementById('pkgFilters').addEventListener('click', (e) => {
+    const btn = e.target.closest('.fpill');
+    if (!btn) return;
+    activeCat = btn.dataset.cat;
+    document.querySelectorAll('#pkgFilters .fpill').forEach(b => b.classList.toggle('active', b === btn));
+    renderPkgs();
+  });
+  pkgSearch.addEventListener('input', renderPkgs);
+  renderPkgs();
+
+  // ===== 2. INTERACTIVE REAL CODE WALKTHROUGH =====
+  const CODE_FILES = [
+    {
+      id: 'purge',
+      tab: 'httpapi/purge.go',
+      lines: [
+        [55, '// INVARIANT: Cross-store purge order: scope/replay -> validate external -> evict & SQLite purge -> delete external -> finalize receipt.', 'safety'],
+        [56, 'func (s *Local) eraseThread(ctx context.Context, threadID, requestID string) error {'],
+        [57, '    scope, err := s.Store.BeginThreadPurge(ctx, threadID, requestID)'],
+        [58, '    if err != nil { return err }'],
+        [61, '    if s.PurgeResources != nil {'],
+        [62, '        if err = s.PurgeResources.CheckThreadPurge(ctx, scope); err != nil { return err }'],
+        [65, '    }'],
+        [66, '    s.Engine.EvictLoop(threadID)'],
+        [67, '    if err = s.Store.CommitThreadPurge(ctx, threadID, requestID, scope); err != nil { return err }'],
+        [70, '    if s.PurgeResources != nil {'],
+        [71, '        if err = s.PurgeResources.FinishThreadPurge(ctx, scope); err != nil { return err }'],
+        [74, '    }'],
+        [75, '    return s.Store.FinishThreadPurge(ctx, threadID, requestID)'],
+        [76, '}'],
+      ]
+    },
+    {
+      id: 'clone',
+      tab: 'thread/state.go',
+      lines: [
+        [94, '// INVARIANT: Clone clips append-only slices and shares immutable nested payloads; Apply must only append or replace pointers, never mutate shared elements in place.', 'safety'],
+        [95, 'func (s *State) Clone() (*State, error) {'],
+        [96, '    out := &State{'],
+        [97, '        Conversations:  make(map[string]*Conversation, len(s.Conversations)),'],
+        [98, '        Runs:           make(map[string]*Run, len(s.Runs)),'],
+        [99, '        Turns:          make(map[string]*Turn, len(s.Turns)),'],
+        [105, '        ModelAttempts:  slices.Clone(s.ModelAttempts),'],
+        [106, '        SkillReads:     slices.Clip(s.SkillReads),'],
+        [107, '        SkillEvidence:  slices.Clip(s.SkillEvidence),'],
+        [108, '        History:        slices.Clip(s.History),'],
+        [109, '        CompactionBody: maps.Clone(s.CompactionBody),'],
+        [113, '    }'],
+        [125, '        cp := *v'],
+        [126, '        cp.MessageIDs = slices.Clip(v.MessageIDs)'],
+        [127, '        cp.CompactionCheckpoints = slices.Clip(v.CompactionCheckpoints)'],
+      ]
+    },
+    {
+      id: 'toolallow',
+      tab: 'thread/turn.go',
+      lines: [
+        [799, 'func (s *State) CheckToolAllowed(conv *Conversation, run *Run, turn *Turn, toolName string) *ToolError {'],
+        [800, '    if run != nil && run.TextOnly {'],
+        [801, '        return &ToolError{Kind: "not_executed", Code: "PERMISSION_DENIED", Message: "textOnly run cannot invoke tools"}'],
+        [802, '    }'],
+        [803, '    if isSubagentRun(conv, run) && isSubagentForbiddenTool(toolName) {'],
+        [804, '        return &ToolError{Kind: "not_executed", Code: "PERMISSION_DENIED", Message: "subagent cannot invoke tool: " + toolName}'],
+        [805, '    }'],
+        [806, '    if conv != nil && conv.Scope != nil && !conv.Scope.AllowsTool(toolName) {'],
+        [807, '        return &ToolError{Kind: "not_executed", Code: "PERMISSION_DENIED", Message: "tool is outside thread scope: " + toolName}'],
+        [808, '    }'],
+        [809, '    if run != nil && run.EnabledTools != nil && !slices.Contains(run.EnabledTools, toolName) {'],
+        [810, '        return &ToolError{Kind: "not_executed", Code: "PERMISSION_DENIED", Message: "tool is not enabled for this run: " + toolName}'],
+        [811, '    }'],
+        [812, '    if turn != nil && !slices.Contains(turn.AdvertisedTools, toolName) {'],
+        [813, '        return &ToolError{Kind: "not_executed", Code: "PERMISSION_DENIED", Message: "tool was not advertised for this turn: " + toolName}'],
+        [814, '    }'],
+        [815, '    return nil'],
+        [816, '}'],
+      ]
+    },
+    {
+      id: 'stop',
+      tab: 'thread/apply.go',
+      lines: [
+        [188, 'func (s *State) applyStopThread(now int64, cmd Command) (Tx, Result, error) {'],
+        [198, '    s.Thread.PausedByUser = true'],
+        [206, '    for _, job := range s.Jobs {'],
+        [207, '        if job.State == JobReady {'],
+        [208, '            tx.cancelJob(s, job.ID, now)  // 仅取消未派发 JobReady，不动在途 JobDispatched'],
+        [209, '        }'],
+        [210, '    }'],
+        [212, '    for _, run := range s.SortedRuns() {'],
+        [213, '        if RunTerminal(run.Status) { continue }'],
+        [216, '        affected = append(affected, run.RunID)'],
+        [217, '        if s.hasDispatchedExternalJob(run.RunID) {'],
+        [218, '            run.Status, run.WaitingFor, run.EndReason, run.UpdatedAt = contract.RunCancelling, nil, Ptr(reason), now'],
+        [219, '            continue'],
+        [220, '        }'],
+        [221, '        s.cancelRun(&tx, run, reason, now)'],
+        [222, '    }'],
+      ]
+    },
+    {
+      id: 'recover',
+      tab: 'loop/engine.go',
+      lines: [
+        [148, '// INVARIANT: Once queued on tl.inbox, wait for tl.handle (which honors req.ctx) so callers never see ctx.Err() mid-commit.', 'safety'],
+        [149, '    select {'],
+        [150, '    case resp := <-req.done: return resp.res, resp.err'],
+        [152, '    case <-tl.stop: ...'],
+        [162, 'func (e *Engine) Recover(ctx context.Context) error {'],
+        [163, '    if err := e.opts.Store.MigrateAllLegacyV8(ctx); err != nil { return err }'],
+        [166, '    openJobs, err := e.opts.Store.ListOpenJobs(ctx)'],
+        [170, '    for _, oj := range openJobs {'],
+        [171, '        if oj.State == thread.JobDispatched && !oj.Replayable {'],
+        [172, '            // SAFETY: Never clear effect_claims or replay dispatched model/tool work after crash.', 'safety'],
+        [174, '            _, rErr := e.Do(ctx, oj.ThreadID, thread.Command{'],
+        [175, '                Kind: thread.CmdRecoverUnknown,'],
+        [176, '                RecoverUnknown: &thread.RecoverUnknownCmd{JobID: oj.ID, ExecutionID: meta.ExecutionID, RunID: meta.RunID, ...},'],
+        [182, '            })'],
+        [186, '            continue'],
+        [187, '        }'],
+        [188, '        if oj.State == thread.JobReady || (oj.State == thread.JobDispatched && oj.Replayable) {'],
+        [190, '            e.runner.Schedule([]thread.Job{{ID: oj.ID, ThreadID: oj.ThreadID, ...}})'],
+        [195, '        }'],
+        [196, '    }'],
+      ]
+    },
+    {
+      id: 'runner',
+      tab: 'loop/runner.go',
+      lines: [
+        [426, 'func (r *JobRunner) runToolJob(ctx context.Context, job thread.Job) {'],
+        [427, '    claimed, err := r.engine.opts.Store.ClaimJob(ctx, job.ID, "tool-worker", r.engine.epoch)'],
+        [428, '    if err != nil || !claimed { return }'],
+        [444, '    if run == nil || thread.RunTerminal(run.Status) || run.Status == contract.RunCancelling {'],
+        [445, '        _ = r.engine.opts.Store.CompleteJob(context.Background(), job.ID, thread.JobCancelled)'],
+        [446, '        return'],
+        [447, '    }'],
+        [459, '    if !acquireSem(ctx, r.toolSem) { ... }'],
+        [465, '    defer releaseSem(r.toolSem)'],
+        [467, '    // SAFETY: Persist dispatched state + process_epoch claim BEFORE any external tool side effect!', 'safety'],
+        [469, '    if _, err := r.engine.Do(ctx, job.ThreadID, thread.Command{'],
+        [470, '        Kind:           thread.CmdToolDispatched,'],
+        [471, '        ToolDispatched: &thread.ToolDispatchedCmd{JobID: job.ID, ExecutionID: exec.ID, StartedAt: startWall},'],
+        [472, '    }); err != nil { ... }'],
+      ]
+    },
+    {
+      id: 'store',
+      tab: 'store/commit.go',
+      lines: [
+        [232, 'func (op *commitOp) exec(tx *sql.Tx) (any, error) {'],
+        [233, '    // INVARIANT: Never resurrect a permanently purged Thread.', 'safety'],
+        [235, '    if err := tx.QueryRowContext(op.ctx, "SELECT EXISTS(SELECT 1 FROM thread_purges WHERE thread_id=?)", op.threadID).Scan(&purged); err != nil { return nil, err }'],
+        [238, '    if purged { return nil, ErrNotFound }'],
+        [242, '    if op.txData.Receipt != nil && op.txData.Receipt.Key != "" {'],
+        [245, '        err := tx.QueryRowContext(op.ctx, "SELECT message_id, data FROM command_receipts WHERE route_id=? AND key=?", op.threadID, op.txData.Receipt.Key).Scan(&msgID, &raw)'],
+        [246, '        if err == nil {'],
+        [247, '            existing, checkErr := decodeReceiptCheck(op.txData.Receipt.Key, msgID, raw, op.txData.Receipt.PayloadHash)'],
+        [248, '            if checkErr != nil { return nil, checkErr }  // 同键异载返回 CONFLICT'],
+        [254, '            return CommitResult{Revision: curRev, EventSeq: curSeq, Replayed: true, ReplayedResult: existing}, nil'],
+        [255, '        }'],
+        [259, '    }'],
+        [273, '    nextRev = op.expectedRev + 1'],
+        [274, '    res, err := tx.ExecContext(op.ctx, "UPDATE routes SET revision=? WHERE id=? AND revision=?", nextRev, op.threadID, op.expectedRev)'],
+      ]
+    }
+  ];
+
+  const CHAINS = [
+    { file: 'purge', s: 55, e: 75, hot: true, title: '1. 入口层：五步跨存储 Purge 不变式', desc: '先校验外部文件/附件占用，再驱逐内存 Loop 并原子删 SQLite，最后删磁盘对象与完结回执，支持同 requestId 幂等重入。', loc: 'internal/adapter/httpapi/purge.go:55-76' },
+    { file: 'clone', s: 94, e: 127, hot: true, title: '2. 状态层：截断式 Clone() 实现 130× 决策提速', desc: 'append-only 切片用 slices.Clip 共享底层数组，可变实体逐项浅拷贝；消除旧 valuecopy 的 36MB 拷贝开销，经双轮评审核验无原地变参。', loc: 'internal/thread/state.go:94-127' },
+    { file: 'toolallow', s: 799, e: 816, hot: true, title: '3. 裁决层：工具调用五重安全门禁（Thermos P0 修复）', desc: '依次校验 TextOnly、子代理禁调、ThreadScope、EnabledTools 与 Turn.AdvertisedTools，阻止模型伪造未暴露工具（F07 实测强行调 bash 被拒）。', loc: 'internal/thread/turn.go:799-816' },
+    { file: 'stop', s: 206, e: 222, hot: true, title: '4. 裁决层：StopThread 保护在途 dispatched 作业', desc: '仅取消 JobReady，若 Run 存在已派发外部作业则先进入 RunCancelling 等外部取消收敛，避免抹除崩溃防重放依据。', loc: 'internal/thread/apply.go:188-222' },
+    { file: 'recover', s: 162, e: 196, hot: true, title: '5. 引擎层：启动折叠 v8 + SIGKILL 强制转 unknown', desc: '先完成 MigrateAllLegacyV8，再扫未关闭 Job：dispatched && !Replayable 强制提交 CmdRecoverUnknown 终结 Run，绝不清空 claim 或自动重放。', loc: 'internal/loop/engine.go:148-196' },
+    { file: 'runner', s: 467, e: 472, hot: true, title: '6. 执行层：先落盘 dispatched 再发外部工具 I/O', desc: '获取并发信号量后，先通过 Engine.Do(CmdToolDispatched) 将派发许可与 process_epoch 持久化，之后才触达 Shell/MCP。', loc: 'internal/loop/runner.go:426-475' },
+    { file: 'store', s: 233, e: 274, hot: false, title: '7. 存储层：单短事务防复活 + 幂等回执 + 乐观锁', desc: '在一次 SQLite 写事务内同时守卫 thread_purges 防复活、command_receipts 幂等/409 冲突与 routes.revision 乐观并发控制。', loc: 'internal/store/commit.go:232-275' },
+  ];
+
+  const codeTabs = document.getElementById('codeTabs');
+  const codeScroll = document.getElementById('codeScroll');
+  const chainPane = document.getElementById('chainPane');
+
+  function escHtml(s) {
+    return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  }
+
+  codeTabs.innerHTML = CODE_FILES.map((f, i) =>
+    `<button class="code-tab ${i === 0 ? 'active' : ''}" type="button" data-file="${f.id}">${f.tab}</button>`
+  ).join('');
+
+  codeScroll.innerHTML = CODE_FILES.map((f, i) =>
+    `<div class="code-file ${i === 0 ? 'active' : ''}" data-file="${f.id}">` +
+    f.lines.map(([ln, text, cls]) =>
+      `<div class="code-line ${cls || ''}" data-line="${ln}"><span class="ln">${ln}</span><span>${escHtml(text)}</span></div>`
+    ).join('') +
+    `</div>`
+  ).join('');
+
+  chainPane.innerHTML = CHAINS.map((c, i) =>
+    `<button class="chain-card ${i === 0 ? 'active' : ''}" type="button" data-idx="${i}">
+      <div class="chain-title">${c.title}${c.hot ? '<span class="badge b-hot">重点审阅</span>' : ''}</div>
+      <div class="chain-desc">${c.desc}</div>
+      <div class="chain-loc">${c.loc}</div>
+    </button>`
+  ).join('');
+
+  function activateCode(fileId, start, end) {
+    document.querySelectorAll('.code-tab').forEach(t => t.classList.toggle('active', t.dataset.file === fileId));
+    document.querySelectorAll('.code-file').forEach(p => p.classList.toggle('active', p.dataset.file === fileId));
+    const pane = codeScroll.querySelector(`.code-file[data-file="${fileId}"]`);
+    if (!pane) return;
+    let first = null;
+    pane.querySelectorAll('.code-line').forEach(line => {
+      const n = Number(line.dataset.line);
+      const hit = start != null && n >= start && n <= end;
+      line.classList.toggle('hl', hit && !line.classList.contains('safety'));
+      if (hit && !first) first = line;
+    });
+    if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  codeTabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('.code-tab');
+    if (btn) activateCode(btn.dataset.file, null, null);
+  });
+  chainPane.addEventListener('click', (e) => {
+    const card = e.target.closest('.chain-card');
+    if (!card) return;
+    const c = CHAINS[Number(card.dataset.idx)];
+    document.querySelectorAll('.chain-card').forEach(x => x.classList.toggle('active', x === card));
+    activateCode(c.file, c.s, c.e);
+  });
+  activateCode(CHAINS[0].file, CHAINS[0].s, CHAINS[0].e);
+
+  // ===== 3. PERFORMANCE COMPARISON BARS =====
+  const PERF_ITEMS = [
+    { name: 'input.receipt · 输入回执延迟', oldV: '12.59 ms', newV: '0.49 ms', pct: 3.9, delta: '−96.1%（消除 2×10ms 轮询）' },
+    { name: 'turn.reply · 单轮回复 SQLite 提交次数', oldV: '10 commits', newV: '3 commits', pct: 30.0, delta: '−70.0%（预算 15）' },
+    { name: 'bash.roundtrip · 完整工具往返耗时', oldV: '353 ms', newV: '196 ms', pct: 55.5, delta: '−44.5%（tool overhead 110.8 → 14.6 ms）' },
+    { name: 'tool.approval · 审批恢复完成耗时', oldV: '385 ms', newV: '208 ms', pct: 54.0, delta: '−46.0%（commits 18 → 11）' },
+    { name: 'decision.long_history.1000 · 决策耗时', oldV: '26.20 ms', newV: '0.20 ms', pct: 0.8, delta: '−99.2%（提速 130×）' },
+    { name: 'decision.long_history.1000 · 内存分配', oldV: '36.67 MB / 141,894 allocs', newV: '0.78 MB / 2,049 allocs', pct: 2.1, delta: '−97.9% 内存 · −98.6% allocs' },
+  ];
+  document.getElementById('perfBars').innerHTML = PERF_ITEMS.map(p => `
+    <div class="pbar-row">
+      <div class="pbar-head">
+        <span>${p.name}</span>
+        <span style="color:var(--success,#059669)">${p.delta}</span>
+      </div>
+      <div class="pbar-track">
+        <div class="pbar-old" style="width:100%"></div>
+        <div class="pbar-new" style="width:${Math.max(p.pct, 1.5)}%"></div>
+      </div>
+      <div class="pbar-legend">
+        <span>旧基线 cb5fc22：${p.oldV}</span>
+        <span><b>方案 B2 实测：${p.newV}</b></span>
+      </div>
+    </div>
+  `).join('');
+
+  // ===== 4. VERBATIM LOGS & F01-F12 TABLE =====
+  const F01_F12 = [
+    ['F01', 'G1', '对话、WS 流式与幂等冲突', '429 ms', '202 回执幂等、异载 409，WS 收到三类增量和提交终态，消息可读。'],
+    ['F02', 'G1', '三类 Wait、Steer 与 Stop', '506 ms', '三类 Wait 均恢复并完成 Run，Steer 在同一 Run 的下一 Turn 生效，Stop 后 Run 为 cancelled。'],
+    ['F03', 'G1', 'SSE 回退、配置修订与游标过期', '512 ms', 'SSE 实时帧、提交帧和 Last-Event-ID 回放可用，配置旧修订 409，过期游标 410 CURSOR_EXPIRED 后可用新快照重连。'],
+    ['F04', 'G2', 'local 模式 Run Diff 链路', '165 ms', 'local 模式修改了实际文件，Run 产物关联工作区且前后快照分别还原对应原文。'],
+    ['F05', 'G2', '附件准备与输入预览', '250 ms', '附件 ready，预览校验通过，inline 冻结附件与大文本 on_demand 经 read_attachment 读取均成功且越权附件被拒绝。'],
+    ['F06', 'G2', '技能源同步与运行期注入', '224 ms', '技能源同步并采用，模型读取到冻结内容，Trace 含该 Run 的对应版本 skill_evidence。'],
+    ['F07', 'G2', '设置、凭据、MCP 与 ThreadScope', '196 ms', '设置版本递增，暂存凭据可释放，MCP status 为 connected。隔离模型只见 mcp__demo__ping，强行调用 bash 被拒绝未执行，MCP 响应正常。'],
+    ['F08', 'G2', '子任务委派与 Run Trace', '171 ms', '委派列表、详情与子会话记录一致，父 Run Trace 含身份、起止时间、状态及 37/11 token 的模型尝试。'],
+    ['F09', 'G3', 'SIGKILL 崩溃恢复与 unknown 防重放', '263 ms', '确认 MCP 调用已 dispatched 后 SIGKILL，同库重启后 Run failed、执行 unknown；通过 API 核验并恢复后原线程可继续，mock 调用总次数仍为 1。'],
+    ['F10', 'G3', 'Schema 8 旧库与实例身份', '5,351 ms', 'Schema 8 旧库固定实例 ID 保持，旧 Thread、Run 和消息可读，模型收到旧历史并完成续接。'],
+    ['F11', 'G3', '归档、Purge 幂等与邻线程保护', '212 ms', '归档后同 requestId 双次 Purge 均成功，目标 Thread 和消息消失，邻线程及项目文件保持原样。'],
+    ['F12', 'G4', '代码量净减至少 50% 与路由退役', '115 ms', '全量 Go 26,967 / 30,886 行，手写生产 Go 25,941 / 30,271 行。7 条代表性退役路由（skill-installations/goals/background-tasks/schedules）全部返回 404。'],
+  ];
+
+  document.getElementById('f01Tbody').innerHTML = F01_F12.map(([id, g, name, ms, act]) =>
+    `<tr><td><code>${id}</code></td><td><code>${g}</code></td><td><b>${name}</b></td><td class="num">${ms}</td><td>${act}</td><td><span class="badge b-pass">PASS</span></td></tr>`
+  ).join('');
+
+  const LOGS = {
+    ci: `Duration: 2m33s  |  Command exited with code 0.
+
+> super-agent@0.1.0 test
+> npm run check:rules && npm run check:docs && npm run check:routing && npm run check:boundaries && npm run check:http-runtime && npm run check:go-readability && npm run check:arch && npm run check:storage-schema && npm run check:builds && npm run typecheck && npm run build:go && npm run test:tools && npm run test:go
+
+docs check passed: 80 active constraint/skill docs, 27 requirement domains
+routing check passed: 14 roles, 6 models synced with single source .agents/resources/t3-routing.json
+boundary check passed
+Go readability check passed (138 handwritten production files)
+archcheck: 6 findings  (全为 should 级别 FILE-05 归属提示，0 must 错误)
+  warning: go-runtime/internal/adapter/httpapi/events.go:29 (go-runtime/internal/loop/live.go) FILE-05
+  warning: go-runtime/internal/adapter/httpapi/local.go:141 (go-runtime/internal/views/views.go) FILE-05
+  warning: go-runtime/internal/adapter/httpapi/purge.go:57 (go-runtime/internal/store/purge.go) FILE-05
+  warning: go-runtime/internal/adapter/httpapi/runtime_handlers.go:33 (go-runtime/internal/adapter/localinputs/store.go) FILE-05
+  warning: go-runtime/internal/adapter/localconfig/binding.go:328 (go-runtime/internal/ctxbuild/preview.go) FILE-05
+  warning: go-runtime/internal/loop/engine.go:24 (go-runtime/internal/ctxbuild/build.go) FILE-05
+Storage schema check passed
+package build check passed: packages/protocol (6 declared entries), packages/client (4 declared entries)
+tsc --noEmit: OK
+go build super-agent-runtime & plugins/okr-schedule: OK
+go -C tools vet ./... && go -C go-runtime vet ./...: OK
+
+> super-agent@0.1.0 check:changed
+rulecheck: 509 files (base HEAD, all false)
+violations: 6  (0 must)
+delegated GO-ARCH-01,GO-ARCH-02,GO-ARCH-03 (node scripts/check-boundaries.mjs): ok
+delegated GO-GEN-01 (node go-runtime/scripts/generate-http-runtime.mjs --check): ok
+delegated GO-GEN-02 (node tools/scripts/generate-storage-schema.mjs --check): ok
+delegated GO-ARCH-04 (node scripts/check-go-boundaries.mjs --self-check): ok
+delegated X-DOC-01 (node scripts/check-docs.mjs): ok
+delegated X-ROUTING-01 (node scripts/check-agent-routing.mjs): ok`,
+
+    perf: `> super-agent@0.1.0 check:perf
+> go -C tools build -o bin/perf ./cmd/perf && tools/bin/perf --root .
+
+RULE     SCENARIO                   METRIC                    VALUE     BUDGET    DELTA  STATUS
+PERF-01  coverage                   ./perf/runtime             0.00       0.00 registered  PASS
+PERF-01  coverage                   ./perf/service             0.00       0.00 registered  PASS
+PERF-01  coverage                   ./perf/state               0.00       0.00 registered  PASS
+PERF-05  budgets                    monotonic                  0.00       0.00 no unapproved budget increases  PASS
+PERF-02  environment                goVersion                  0.00       0.00 go1.27.4 -> go1.27.4  PASS
+PERF-02  environment                platform                   0.00       0.00 darwin/arm64 -> darwin/arm64  PASS
+PERF-04  input.receipt              receipt.ms                 0.49      80.00    +1.2%  PASS
+PERF-07  input.receipt              sqlite.commits             1.00       2.00    +0.0%  PASS
+PERF-07  input.receipt              sqlite.rows                8.00      20.00    +0.0%  PASS
+PERF-06  resource.recovery          goroutines.delta           1.00       2.00    +0.0%  PASS
+PERF-04  turn.reply                 completion.ms            156.00     800.00    +5.4%  PASS
+PERF-03  turn.reply                 events.per_turn            8.00      10.00    +0.0%  PASS
+PERF-07  turn.reply                 sqlite.commits             3.00      15.00    +0.0%  PASS
+PERF-07  turn.reply                 sqlite.rows               12.00      35.00    +0.0%  PASS
+PERF-04  bash.roundtrip             completion.ms            196.00    1500.00    -2.0%  PASS
+PERF-07  bash.roundtrip             sqlite.commits            10.00      25.00   +11.1%  PASS
+PERF-07  bash.roundtrip             sqlite.rows               22.00      70.00    +0.0%  PASS
+PERF-04  bash.roundtrip             tool.duration_ms          19.85     400.00    +0.1%  PASS
+PERF-04  bash.roundtrip             tool.overhead_ms          14.64     380.00    -0.8%  PASS
+PERF-04  tool.approval              approval.wait_ms         181.00     800.00    +0.0%  PASS
+PERF-04  tool.approval              completion.ms            208.00    1500.00    +1.0%  PASS
+PERF-07  tool.approval              sqlite.commits            11.00      25.00    +0.0%  PASS
+PERF-07  tool.approval              sqlite.rows               25.00      70.00    +0.0%  PASS
+PERF-03  resume.catchup             events.total              82.00     120.00    +0.0%  PASS
+PERF-04  resume.catchup             resume.ms                  5.67     200.00    +0.1%  PASS
+PERF-03  decision.long_history.100  allocs                   243.00     600.00    +0.0%  PASS
+PERF-03  decision.long_history.100  bytes                  80483.00  250000.00    -0.0%  PASS
+PERF-04  decision.long_history.100  ns                     15679.00  200000.00    -4.8%  PASS
+PERF-03  decision.long_history.1000 allocs                  2049.00    5000.00    +0.0%  PASS
+PERF-03  decision.long_history.1000 bytes                 776971.00 2000000.00    -0.0%  PASS
+PERF-04  decision.long_history.1000 ns                    201956.00 2000000.00    +1.3%  PASS
+perf: 0 failed, 0 warned`,
+
+    mygo: `> super-agent@0.1.0 check:mygo
+MYGO-BUILD-01: mygo-workspace and plugins/okr-schedule vet and production build passed
+
+> super-agent@0.1.0 test:mygo-behavior  (12/12 PASS)
+[pass] F01 空间内三态顺序和会话元信息
+[pass] F02 侧栏宽度取值与重启恢复
+[pass] F03 已读回执、审批和后台完成
+[pass] F04 六类后端统一增量流式正文
+[pass] F05 稳定的过程和 Part 行身份
+[pass] F06 CLI SQLite 批量提交
+[pass] F07 逐 Thread 草稿和视图状态
+[pass] F08a Agent 锁定、Handoff 和审批续跑
+[pass] F08b Go Runtime WebSocket 和 SSE 续订（WS 分片/Ping/Pong/游标8 + SSE 游标9/CURSOR_EXPIRED）
+[pass] F09 双控缩放和布局投影
+[pass] F10 配置防抖、关闭刷盘和恢复默认
+[pass] F13 终止后的确认与静态正文（Unknown 同键重试和自动补发均未打开会话）
+
+> super-agent@0.1.0 test:mygo-plugins-behavior  (10/10 PASS, 0 FAIL, 0 BLOCKED)
+F01 PASS 2013 ms · F02 PASS 18305 ms · F03 PASS 2108 ms · F04 PASS 2699 ms · F06 PASS 560 ms · F07 PASS 2053 ms
+F09 PASS 1159 ms Go Runtime 后端工具回调与隔离（Trace exposedTools 恰为两个 scoped 工具，Thread 无 workspaceId）
+F10 PASS 2910 ms 5 个外部 CLI/ACP 后端切换与护栏
+F11 PASS 46123 ms 越权、超时、取消与凭据隔离
+F13 PASS 1612 ms deliver 崩溃对账与 unknown 不重放
+
+> super-agent@0.1.0 test:mygo-bots-behavior  (18/18 PASS)
+[PASS] F01..F16 · F17 (1432 ms) Ticket 入单自动执行与 Go Runtime 实时 steer · F18 (1420 ms) SIGKILL 恢复写副作用 unknown 零重放
+
+> super-agent@0.1.0 test:mygo-bot-trace-behavior  (12/12 PASS)
+[pass] F01..F12（含 F06 Go 原生 Live Steer、F09 SIGKILL 跨 Boot 恢复、F10 Go 34/12 Token 与 Provider TTFT）
+
+> super-agent@0.1.0 test:mygo-bot-mcp-behavior  (5/5 PASS)
+[pass] R01..R05（SQLite v12→v13 迁移、OKR 插件重启换端口零漂移、Dry-Run 6/6、乐观锁 409、SIGKILL 恢复与 0 明文凭据）
+
+$ go -C tools run ./cmd/workspace-verify --backend go
+pass superagent/mygo-workspace TestChatWithRealRuntime/permanent_purge_preserves_neighboring_Thread
+pass superagent/mygo-workspace TestChatWithRealRuntime
+pass superagent/mygo-workspace TestGoAgentPermissionReachesNativeConfiguration
+
+> super-agent@0.1.0 report
+检测 arch… 检测 changed… 检测 perf… 检测 behavior…
+轮次 001 · docs/requirements/go-runtime-loop-slim/report/index.html
+=== MYGO DIFF CHECK ===  (空，0 改动)
+=== ALL CHECKS PASSED ===`,
+
+    thermos: `独立评审轮次 1（跨家族双路并发）：
+  - 正确性评审（Claude Opus 5.5）+ 可维护性评审（Gemini 4 Carbon）
+  - 检出并全部修复：
+    [P0-1] 工具执行缺少 AdvertisedTools / EnabledTools / ThreadScope / TextOnly / 子代理强校验 -> 修复于 thread/turn.go + loop/runner.go，并在 F07 增加强行调用 bash 被拒回归断言
+    [P1-1] StopThread 跳过 RunCancelling 并误取消在途 JobDispatched -> 修复于 thread/apply.go + store/commit.go
+    [P1-2] Engine.Do / Close / EvictLoop 退出期间请求丢失与竞态 -> 修复于 loop/engine.go + loop/runner.go
+    [P1-3] MigrateLegacyV8 漏解析旧 tool effect 的 executionId 映射 -> 修复于 store/migrate_v8.go + store/purge.go
+    [P1-4] ctxbuild 预览与运行工具目录分裂、大文本 read_attachment 缺失 Grants 校验 -> 统一 assembleTools 并补齐 F05/F08 断言
+    [P1-5] DelegationDelivery 未从 Incorporated 收敛至 Processed -> 修复于 thread/turn.go + apply.go
+    [P1-6] /v1/server 缺 runtimeFeatures.delegationsV1: true -> 修复于 httpapi/local.go 并清理 IDL 退役开关
+    [P2×4] unresolved vs inconclusive 区分、ctx 取消竞态回执、终态 unknown 保留、错误不静默丢弃；拆分超大 localconfig/localinputs 文件；迁移 verify-deepseek-live.mjs；规范 5 处 INVARIANT/COMPAT/SAFETY 注释
+
+独立评审轮次 2（Claude Opus 5.5 定向复核）：
+  - 确认 P0-1、P1-1/3/4 及 State.Clone() 共享切片安全不变式全部闭环
+  - 指出 6 处边界细节（thread/apply.go、thread/turn.go、loop/engine.go、loop/runner.go、store/purge.go、store/migrate_v8.go），全部直接修复
+  - 同步 archcheck/contract.json 新增跨层只读符号并消除 GO-STYLE-05 多行注释
+  - 最终整套验证重跑（step 273，2m33s）全绿退出（exit 0）`
+  };
+
+  document.getElementById('log-ci').textContent = LOGS.ci;
+  document.getElementById('log-perf').textContent = LOGS.perf;
+  document.getElementById('log-mygo').textContent = LOGS.mygo;
+  document.getElementById('log-thermos').textContent = LOGS.thermos;
+
+  let activeLog = 'f01';
+  document.getElementById('logTabBtns').addEventListener('click', (e) => {
+    const btn = e.target.closest('.fpill');
+    if (!btn) return;
+    activeLog = btn.dataset.log;
+    document.querySelectorAll('#logTabBtns .fpill').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.log-pane').forEach(p => p.classList.toggle('active', p.dataset.log === activeLog));
+  });
+
+  document.getElementById('copyLogBtn').addEventListener('click', async () => {
+    const text = activeLog === 'f01'
+      ? F01_F12.map(r => `${r[0]} PASS (${r[3]}) ${r[2]}: ${r[4]}`).join('\n')
+      : LOGS[activeLog];
+    try {
+      await navigator.clipboard.writeText(text);
+      const btn = document.getElementById('copyLogBtn');
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制当前日志'; }, 1500);
+    } catch {}
+  });
+
+  // ===== 5. REGRESSION POOL TABLE & COMMIT DRAFT =====
+  const REG_ROWS = [
+    ['F01', '对话、WS 流式与幂等冲突', '迁入 tools/scripts/behavior/', 'b-add', '核心主链路与 202/409 幂等契约，长期防回归价值最高'],
+    ['F02', '三类 Wait、Steer 与 Stop', '迁入 tools/scripts/behavior/', 'b-add', '覆盖审批/问答/补件、Steer 下一 Turn 与 RunCancelling 停止闭环'],
+    ['F03', 'SSE 回退、配置修订与游标过期', '迁入 tools/scripts/behavior/', 'b-add', '保护旧 SSE 回退、乐观锁 409 与 410 CURSOR_EXPIRED 重同步契约'],
+    ['F04', 'local 模式 Run Diff 链路', '迁入 tools/scripts/behavior/', 'b-add', '保护唯一执行模式 local 的前后快照捕获与产物读取'],
+    ['F05', '附件准备与输入预览（含 read_attachment）', '迁入 tools/scripts/behavior/', 'b-add', '覆盖 inline/on_demand 双路径及 Grants 越权拒绝护栏'],
+    ['F06', '技能源同步与运行期注入', '迁入 tools/scripts/behavior/', 'b-add', '保护技能冻结、ReadFrozen 与 Trace skill_evidence 闭环'],
+    ['F07', '设置、凭据、MCP 与 ThreadScope 隔离', '迁入 tools/scripts/behavior/', 'b-add', '含 P0 安全回归（模型强行调用越权 bash 必须被硬拦截）'],
+    ['F08', '子任务委派与 Run Trace', '迁入 tools/scripts/behavior/', 'b-add', '保护委派 Delivery 收敛与 model_attempt token/时序完整性'],
+    ['F09', 'SIGKILL 崩溃恢复与 unknown 防重放', '迁入 tools/scripts/behavior/', 'b-add', '真实进程硬杀级防重放红线（外部调用总次数严格等于 1）'],
+    ['F10', 'Schema 8 旧库折叠与实例身份保持', '随需求留档', 'b-same', '属于 v8 旧数据结构升级过渡验证，可随需求留档备查'],
+    ['F11', '归档、Purge 幂等与邻线程保护', '迁入 tools/scripts/behavior/', 'b-add', '跨存储 5 步清理与防误删邻线程红线'],
+    ['F12', '代码量净减 ≥50% 与退役路由 404', '随需求留档', 'b-same', '与 cb5fc22 基线行数阈值绑定，后续迭代新增代码后阈值会变化'],
+  ];
+  document.getElementById('regTbody').innerHTML = REG_ROWS.map(([id, name, act, cls, reason]) =>
+    `<tr><td><code>${id}</code></td><td><b>${name}</b></td><td><span class="badge ${cls}">${act}</span></td><td>${reason}</td></tr>`
+  ).join('');
+
+  const COMMIT_DRAFT = `refactor(go-runtime): replace actor loop with typed thread loop (Plan B2, -56% Go LOC)
+
+Why:
+- go-runtime on main (cb5fc22) had grown to 66 packages / 61,773 Go LOC across 7 layers
+  with per-message full LoadSnapshot, 59 record kinds, 162 HTTP routes (MyGo uses ~53),
+  and multi-hop input polling.
+
+What changed:
+- Core loop: replaced 27 old loop/actor/durable/effect/query packages (-29,033 LOC) with
+  5 typed packages: internal/{thread,loop,store,ctxbuild,views} (+8,725 LOC), keeping a
+  strict 28-package DAG and zero-DDL reuse of SQLite Schema 8 (+ startup MigrateAllLegacyV8).
+- Non-MyGo & adapters: removed 11 unused domain packages (-6,032 LOC), slimmed 4 local
+  adapters (-7,200 LOC, local-only execution mode), and trimmed OpenAPI/protocol/client
+  from 162 to 53 operations / 50 paths with zero edits to mygo-workspace/ or plugins/.
+- Tooling & docs: synced check-go-boundaries, archcheck, storageschema, perf scenarios,
+  and migrated mygo-plugin-okr-schedule verify F09/F14 to public HTTP/Trace assertions.
+
+Verification:
+- npm test (13 gates), npm run check:changed, npm run check:perf (0 failed/0 warned;
+  decision.long_history.1000: 26.2ms -> 0.20ms, input.receipt: 12.6ms -> 0.49ms).
+- go-runtime-loop-slim verify.mjs F01-F12: 12/12 PASS (Go LOC 61,773 -> 26,967, -56.35%).
+- check:mygo + 5 MyGo behavior suites (57/57 PASS) + workspace-verify --backend go PASS.
+- Cross-family pstack-thermos (2 rounds) + pstack-deslop closed; report round 001 recorded.`;
+  document.getElementById('commitDraft').textContent = COMMIT_DRAFT;
+
+  document.getElementById('copyCommitBtn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(COMMIT_DRAFT);
+      const btn = document.getElementById('copyCommitBtn');
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制草稿'; }, 1500);
+    } catch {}
+  });
+
+  // ===== 6. TOP NAVIGATION & EXPAND ALL =====
+  const app = document.getElementById('mgApp');
+  const expandBtn = document.getElementById('expandAllBtn');
+
+  document.querySelector('.mg-tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('.mg-tab');
+    if (!btn) return;
+    if (app.classList.contains('expand-all')) {
+      app.classList.remove('expand-all');
+      expandBtn.classList.remove('active');
+      expandBtn.textContent = '展开全部章节';
+    }
+    const id = btn.dataset.panel;
+    document.querySelectorAll('.mg-tab').forEach(t => t.classList.toggle('active', t === btn));
+    document.querySelectorAll('.mg-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + id));
+  });
+
+  expandBtn.addEventListener('click', () => {
+    const on = app.classList.toggle('expand-all');
+    expandBtn.classList.toggle('active', on);
+    expandBtn.textContent = on ? '恢复分页视图' : '展开全部章节';
+  });
+})();
+</script>
+<footer class="pub-foot">
+  Go Runtime Loop 精简重构报告 · 基线 <code>cb5fc22</code> → 分支 <code>refactor/go-runtime-loop-slim</code> · 2026-12-09
+</footer>
+<script>
+  document.getElementById('themeToggleBtn')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', cur);
+    localStorage.setItem('mg-theme', cur);
+  });
+</script>
+</body>
+</html>
