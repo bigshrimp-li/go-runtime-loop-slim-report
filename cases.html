@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Runtime Loop 新旧流程对照与 5 大常用 Case 实跑日志</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif);
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--foreground, #0f172a);
+    -webkit-font-smoothing: antialiased;
+  }
+  .cf-app {
+    max-width: 1280px;
+    margin: 0 auto;
+    display: grid;
+    gap: 12px;
+  }
+  .cf-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px);
+  }
+  .cf-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cf-tab {
+    appearance: none;
+    border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f1f5f9);
+    color: var(--muted-foreground, #475569);
+    padding: 5px 11px;
+    border-radius: 999px;
+    font: 600 12px/1.25 var(--font-sans, sans-serif);
+    cursor: pointer;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .cf-tab:hover { border-color: var(--primary, #0f766e); color: var(--foreground, #0f172a); }
+  .cf-tab.active {
+    background: var(--primary, #0f766e);
+    border-color: var(--primary, #0f766e);
+    color: var(--primary-foreground, #ffffff);
+  }
+  .cf-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font: 600 11px var(--font-mono, ui-monospace, monospace);
+    border: 1px solid var(--success, #059669);
+    background: rgba(16, 185, 129, 0.12);
+    color: var(--success, #059669);
+  }
+  .card {
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: var(--radius, 10px);
+    padding: 14px 16px;
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .card h2 { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--foreground, #0f172a); }
+  .sub { font-size: 12px; color: var(--muted-foreground, #475569); }
+  .goal-box {
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--secondary, #f8fafc);
+    border-left: 3px solid var(--primary, #0f766e);
+    font-size: 12.5px;
+  }
+  .judge-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  .judge-list li b { color: var(--foreground, #0f172a); }
+  .metric-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 8px;
+  }
+  .m-tile {
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border, #dbe3ec);
+    background: var(--secondary, #f8fafc);
+    display: grid;
+    gap: 3px;
+  }
+  .m-label { font-size: 11px; color: var(--muted-foreground, #475569); font-weight: 600; }
+  .m-vals {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 5px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 12px;
+  }
+  .m-old { color: var(--muted-foreground, #64748b); text-decoration: line-through; font-size: 11px; }
+  .m-new { color: var(--foreground, #0f172a); font-weight: 700; }
+  .m-tag {
+    display: inline-block;
+    width: fit-content;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    color: var(--success, #059669);
+  }
+  .svg-box {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: 8px;
+    background: var(--secondary, #f8fafc);
+    padding: 8px;
+  }
+  .svg-box svg { display: block; width: 100%; height: auto; min-width: 620px; }
+  .log-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+  }
+  .log-col {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .log-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .tag-old { color: var(--warning, #b45309); }
+  .tag-new { color: var(--success, #059669); }
+  .log-pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--code-background, #0f172a);
+    color: var(--code-foreground, #e2e8f0);
+    font: 11px/1.5 var(--font-mono, ui-monospace, monospace);
+    overflow: auto;
+    max-height: 360px;
+    white-space: pre;
+    border: 1px solid var(--border, #334155);
+  }
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border, #dbe3ec);
+    border-radius: 8px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--border, #e2e8f0); text-align: left; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  th { background: var(--secondary, #f1f5f9); color: var(--muted-foreground, #475569); white-space: nowrap; }
+  td.num, th.num { text-align: right; font-family: var(--font-mono, ui-monospace, monospace); white-space: nowrap; }
+  .good { color: var(--success, #059669); font-weight: 700; }
+  @media (max-width: 820px) {
+    .log-split { grid-template-columns: 1fr; }
+  }
+</style>
+<meta name="description" content="5 大常用 Case 双版本实跑对照（cb5fc22 vs ce589a7）：新旧核心流程图、HTTP/WS 日志与 SQLite 落库快照，辅助直观判断重构正确性。">
+<style>
+  :root {
+    --background: #f6f8fb; --foreground: #0f172a; --muted-foreground: #475569;
+    --card: #ffffff; --secondary: #f1f5f9; --border: #dbe3ec;
+    --primary: #0f766e; --primary-foreground: #ffffff;
+    --success: #059669; --warning: #b45309; --warning-surface: rgba(217,119,6,0.12);
+    --destructive: #dc2626; --code-background: #0f172a; --code-foreground: #e2e8f0;
+    --radius: 12px;
+  }
+  html[data-theme="dark"] {
+    --background: #0b1220; --foreground: #e5edf8; --muted-foreground: #94a3b8;
+    --card: #111a2e; --secondary: #18233a; --border: #263552;
+    --primary: #2dd4bf; --primary-foreground: #042f2e;
+    --success: #34d399; --warning: #fbbf24; --warning-surface: rgba(251,191,36,0.13);
+    --destructive: #f87171; --code-background: #070d19; --code-foreground: #e2e8f0;
+  }
+  body { background: var(--background); padding: 20px 18px 56px !important; transition: background .2s, color .2s; }
+  .pub-hero {
+    max-width: 1280px; margin: 0 auto 14px; padding: 18px 22px;
+    border-radius: var(--radius); border: 1px solid var(--border);
+    background: linear-gradient(135deg, var(--card) 0%, var(--secondary) 100%);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .pub-hero h1 { margin: 0; font-size: 20px; color: var(--foreground); }
+  .pub-hero p { margin: 4px 0 0; font-size: 13px; color: var(--muted-foreground); }
+  .pub-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .nav-link-btn {
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 13px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1px solid var(--primary); color: var(--primary); background: transparent;
+  }
+  .nav-link-btn:hover { background: var(--primary); color: var(--primary-foreground); }
+  .theme-btn {
+    appearance: none; border: 1px solid var(--border); background: var(--card); color: var(--foreground);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+</style>
+<script>
+  (function() {
+    const saved = localStorage.getItem('mg-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+  })();
+</script>
+</head>
+<body>
+<header class="pub-hero">
+  <div>
+    <h1>Go Runtime Loop · 5 大常用 Case 执行流程与双版本真机日志对照</h1>
+    <p>同一套真实客户端同时运行旧二进制 cb5fc22 (46MB) 与新二进制 ce589a7 (40MB)，逐行对照核心流程、SQLite 物理表与防重放现场</p>
+  </div>
+  <div class="pub-actions">
+    <a class="nav-link-btn" href="./index.html">← 返回总览与包明细报告</a>
+    <button class="theme-btn" id="themeToggleBtn" type="button">切换深色 / 浅色</button>
+  </div>
+</header>
+
+<div class="cf-app">
+  <nav class="cf-nav">
+    <div class="cf-tabs" id="caseTabs"></div>
+    <span class="cf-chip">双版本同机实跑 · cb5fc22 vs ce589a7</span>
+  </nav>
+
+  <div id="caseHost" style="display:grid;gap:12px;"></div>
+</div>
+
+<script>
+(() => {
+  const CASES = [{"id": "c1", "tab": "Case 1 · 流式对话与幂等", "title": "Case 1 · 普通流式对话 + 同键重试幂等 + 异载 409 冲突", "goal": "验证最核心的日常聊天主链路：输入持久接收（202）、同 requestId 重放不重复起 Run、同键不同载荷返回 409 IDEMPOTENCY_CONFLICT，以及 WebSocket 实时增量帧（thinking / text）与提交事件是否完全等价。", "judgePoints": ["对外行为 100% 等价：同 requestId 首次 202、同载重试 202 复用同一 runId、异载返回 409 IDEMPOTENCY_CONFLICT；WS 收到相同 thinking_delta 与 text_delta，最终回复逐字一致。", "内部路径砍半且零轮询：POST /v1/threads 33.4ms → 1.67ms，首次 SubmitInput 31.53ms → 15.56ms，同载幂等重试 13.27ms → 1.38ms；Actor inbox 12 条 → 0 条，Thread SQLite 提交 12 次 → 6 次。", "存储碎片彻底收拢：records 表从 14 种 RecordKind（15 行）收拢为 2 种（thread_state:1 + message:2），不再产生 @runtime-control 跨路由提交（3 → 0）。"], "metrics": [["建线程耗时", "33.4 ms", "1.67 ms", "快 20×"], ["首次输入 202 / 幂等重试", "31.53 / 13.27 ms", "15.56 / 1.38 ms", "重试快 9.6×"], ["Thread SQLite 提交 (rev)", "12 次 (+ctrl 3)", "6 次 (+ctrl 0)", "提交 −50%"], ["Actor inbox 消息数", "12 条", "0 条", "彻底消除"], ["records 碎片种类 / 行数", "14 种 / 15 行", "2 种 / 3 行", "聚合单一化"], ["异步 effects 作业数", "4 个", "2 个", "−50%"]], "oldSteps": [["1. HTTP + rpcParams 二次编码", "httpapi → runtimeapi → runtime/input_commands.go:submitInput"], ["2. Actor 3 跳 + 10ms 轮询", "inbox: input.prepare → submitInput → awaitReceipt(10ms) → input.observed"], ["3. 每消息全量 LoadSnapshot", "actor.System 对 12 条 inbox 逐条全量读 14 种 records 并 Unmarshal"], ["4. 独立 context.prepare Effect", "另起异步 Effect 组装上下文再发 context.prepared 回 inbox"], ["5. 模型流式 + 两次 model.timing", "model.generate 推流 + 写 2 条 model.timing + model.completed"], ["6. ProjectEvents 事后 diff", "对比前后快照推导事件（产生重复 input.accepted ×2）"]], "newSteps": [["1. HTTP 直解强类型 Command", "httpapi/runtime_handlers.go 直接冻结输入，无 runtimeapi / rpcParams"], ["2. 1 次短事务落盘 + 立刻 202", "Engine.Do(SubmitInput) → CheckReceipt → State.Apply → Store.Commit(单事务)"], ["3. 内存常驻 threadLoop 零重读", "per-threadID 串行 goroutine 持有 State，0 条 inbox，Clone() 截断切片"], ["4. 事务外组装上下文并先标 dispatched", "JobRunner.runModelJob 在事务外 ctxbuild，先提交 ModelDispatched 再出网"], ["5. LiveHub 零锁推送增量帧", "stream.thinking_delta / text_delta 直推 WS/SSE，终稿单事务写 ModelCompleted"], ["6. Apply 直出清晰公开事件", "直出 input.accepted → run.started → model.dispatched → run.completed"]], "oldLog": "=== HTTP 实测时序（cb5fc22 旧架构）===\n[t+  152ms] POST /v1/threads                    -> 201 (33.4 ms)\n[t+188.5ms] POST /v1/threads/.../inputs (首次)   -> 202 (31.53 ms)  requestId=req-chat-001\n[t+201.9ms] POST /v1/threads/.../inputs (同载)   -> 202 (13.27 ms)  幂等复用 runId\n[t+  203ms] POST /v1/threads/.../inputs (异载)   -> 409 (1.06 ms)  code=IDEMPOTENCY_CONFLICT\n\n=== WebSocket 实收帧序列 ===\n  [committed #3] input.accepted\n  [committed #4] run.started\n  [committed #5] input.accepted\n  [committed #6] thread.status_changed\n  [committed #7] message.committed\n  [committed #8] thread.status_changed\n  [live] stream.thinking_delta: \"分析 4 层目录结构...\"\n  [live] stream.text_delta: \"核心由 thread、loop、store、ctxbuild 组成。\"\n  [committed #9] message.committed\n  [committed #10] run.completed\n\n=== SQLite 落库现场（routes.revision=12，@runtime-control rev=3）===\nrecords (14 种 / 15 行):\n  message:2, conversation:1, engine_file_binding:1, engine_file_settlement:1\n  engine_history:1, engine_model_timing:1, engine_request:1, engine_usage:1\n  input:1, input_preparation:1, message_listing:1, run:1\n  thread:1, turn:1\ninbox (12 条 Actor 消息，每条均全量 LoadSnapshot):\n  01. createThread\n  02. input.prepare\n  03. submitInput\n  04. input.observed\n  05. input.finishCompleted\n  06. files.prepared\n  07. context.prepared\n  08. model.dispatch\n  09. model.timing\n  10. model.timing\n  11. model.completed\n  12. files.settled\neffects (4 个):\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - files.settle                 [completed]", "newLog": "=== HTTP 实测时序（ce589a7 方案 B2 新架构）===\n[t+ 77.9ms] POST /v1/threads                    -> 201 (1.67 ms)\n[t+  102ms] POST /v1/threads/.../inputs (首次)   -> 202 (15.56 ms)  requestId=req-chat-001\n[t+103.4ms] POST /v1/threads/.../inputs (同载)   -> 202 (1.38 ms)  幂等复用 runId\n[t+106.2ms] POST /v1/threads/.../inputs (异载)   -> 409 (2.79 ms)  code=IDEMPOTENCY_CONFLICT\n\n=== WebSocket 实收帧序列 ===\n  [committed #3] input.accepted\n  [committed #4] message.created\n  [committed #5] run.started\n  [committed #6] turn.requested\n  [committed #7] model.dispatched\n  [live] stream.thinking_delta: \"分析 4 层目录结构...\"\n  [live] stream.text_delta: \"核心由 thread、loop、store、ctxbuild 组成。\"\n  [committed #8] message.created\n  [committed #9] message.committed\n  [committed #10] run.completed\n\n=== SQLite 落库现场（routes.revision=6，@runtime-control rev=0）===\nrecords (2 种 / 3 行):\n  message:2, thread_state:1\ninbox (0 条):\n  (0 条：方案 B2 已彻底消除 Actor inbox 队列)\neffects (2 个):\n  - model                        [completed]\n  - files_settle                 [completed]"}, {"id": "c2", "tab": "Case 2 · 权限审批与 Diff", "title": "Case 2 · 带权限审批的本地写文件 + Run 前后快照 Diff", "goal": "验证最常见的写工具闭环：模型发起 write(notes.txt) → 在 approve_all 策略下挂起 Wait(permission) → 审批前绝不改写磁盘 → 人工 :resolve(allow) 放行 → local 模式执行并捕获前后快照 → 喂回模型产出终稿与 artifacts。", "judgePoints": ["安全边界 100% 守住：Wait 挂起期间磁盘 notes.txt 实测保持原内容 \"v1: old actor loop\"；只有收到 :resolve(allow) 后才写入 \"v2: typed thread loop\"。", "本地快照 Diff 完整：GET /v1/runs/{id}/artifacts 返回 notes.txt (modified)，前后 snapshotId 分别精确还原 v1 与 v2 原文。", "全流程提交与碎片大幅压缩：SQLite 提交 19 → 12 次（−37%），inbox 19 条 → 0 条，records 从 18 种 27 行降至 2 种 5 行，公开事件从匿名 thread.status_changed 变为清晰的 wait.created → wait.answered → tool.started → tool.completed。"], "metrics": [["审批前磁盘状态", "v1: old actor loop", "v1: old actor loop", "未审批零写入"], ["Diff 前/后快照还原", "v1: old actor loop → v2: typed thread loop", "v1: old actor loop → v2: typed thread loop", "100% 一致"], ["Wait 时 SQLite 提交", "10 次", "6 次", "−40%"], ["完结时 SQLite 提交", "19 次 (+ctrl 3)", "12 次 (+ctrl 0)", "−37%"], ["Actor inbox 消息数", "19 条", "0 条", "彻底消除"], ["records 碎片种类 / 行数", "18 种 / 27 行", "2 种 / 5 行", "行数 −81%"]], "oldSteps": [["1. Turn 1 生成 write 调用", "10 次 inbox 往返后才进入 tool.prepare → 生成 Wait(permission)"], ["2. 挂起态落盘 16 种 Record", "dbAtWait: revision=10, 16 种 records (18行), 4 个 effects"], ["3. POST :resolve(allow)", "wait_commands.go 编码 rpcParams → inbox: resolvePermission"], ["4. 工具执行 3 跳 + 全量重读", "tool.dispatch → tool.timing → tool.completed（每次全量 LoadSnapshot）"], ["5. Turn 2 再次异步准备上下文", "context.prepare → model.dispatch → model.timing → model.completed"], ["6. 文件结算落盘", "files.settle 释放前后快照；全流程共 19 次提交、8 个 effects"]], "newSteps": [["1. Turn 1 ModelCompleted → ToolPrepared", "纯状态机校验 CheckToolAllowed，prepareTool 检查路径安全后挂起 Wait"], ["2. 挂起态仅 2 种 Record", "dbAtWait: revision=6, thread_state:1 + message:2, 发出 #8 wait.created"], ["3. POST :resolve(allow)", "直调 Engine.Do(ResolvePermission)，推进 Execution=ready 并派 tool Job"], ["4. 事务外 local 执行 + 前后快照", "先写 ToolDispatched，再执行 write 并由 workspacefiles 抓前后快照"], ["5. ToolCompleted 直启 Turn 2", "单事务落盘工具结果与 Turn 2 model Job（省去独立 context.prepare）"], ["6. 终稿 + files_settle 收尾", "全流程 12 次提交、0 条 inbox、5 个 effects，artifacts 精确还原 v1/v2"]], "oldLog": "=== 行为结果校验（cb5fc22 旧架构）===\n审批前磁盘 notes.txt : v1: old actor loop\nRun 产物 diffFiles   : ['notes.txt (modified)']\ninputSnapshot 还原   : v1: old actor loop\nresultSnapshot 还原  : v2: typed thread loop\n最终回复 answer      : 已更新 notes.txt 为 v2\n\n=== 挂起态 SQLite（Wait=permission，revision=10）===\nrecords (16 种 / 18 行):\n  message:3, conversation:1, engine_file_binding:1, engine_history:1\n  engine_model_timing:1, engine_request:1, engine_tool:1, engine_usage:1\n  execution:1, input:1, input_preparation:1, message_listing:1\n  run:1, thread:1, turn:1, wait:1\n\n=== 终态 SQLite（revision=19，inbox=19 条）===\nrecords (18 种 / 27 行):\n  message:5, engine_history:2, engine_model_timing:2, engine_request:2\n  engine_usage:2, turn:2, conversation:1, engine_file_binding:1\n  engine_file_settlement:1, engine_tool:1, execution:1, input:1\n  input_preparation:1, message_listing:1, run:1, thread:1\n  tool_admission:1, wait:1\ninbox 全序列 (19 条):\n  01. createThread\n  02. input.prepare\n  03. submitInput\n  04. input.finishCompleted\n  05. files.prepared\n  06. context.prepared\n  07. model.dispatch\n  08. model.timing\n  09. model.completed\n  10. tool.prepared\n  11. resolvePermission\n  12. tool.dispatch\n  13. tool.timing\n  14. tool.completed\n  15. context.prepared\n  16. model.dispatch\n  17. model.timing\n  18. model.completed\n  19. files.settled\n公开事件 (17 条):\n  #2 thread.created\n  #3 input.accepted\n  #4 run.started\n  #5 thread.status_changed\n  #6 message.committed\n  #7 thread.status_changed\n  #8 message.committed\n  #9 message.committed\n  #10 thread.status_changed\n  #11 wait.answered\n  #12 thread.status_changed\n  #13 thread.status_changed\n  #14 message.committed\n  #15 thread.status_changed\n  #16 thread.status_changed\n  #17 message.committed\n  #18 run.completed", "newLog": "=== 行为结果校验（ce589a7 方案 B2 新架构）===\n审批前磁盘 notes.txt : v1: old actor loop\nRun 产物 diffFiles   : ['notes.txt (modified)']\ninputSnapshot 还原   : v1: old actor loop\nresultSnapshot 还原  : v2: typed thread loop\n最终回复 answer      : 已更新 notes.txt 为 v2\n\n=== 挂起态 SQLite（Wait=permission，revision=6）===\nrecords (2 种 / 3 行):\n  message:2, thread_state:1\n\n=== 终态 SQLite（revision=12，inbox=0 条）===\nrecords (2 种 / 5 行):\n  message:4, thread_state:1\neffects (5 个):\n  - model                        [completed]\n  - tool                         [completed]\n  - tool                         [completed]\n  - model                        [completed]\n  - files_settle                 [completed]\n公开事件 (15 条):\n  #2 thread.created\n  #3 input.accepted\n  #4 message.created\n  #5 run.started\n  #6 turn.requested\n  #7 model.dispatched\n  #8 wait.created\n  #9 wait.answered\n  #10 tool.started\n  #11 tool.completed\n  #12 turn.requested\n  #13 model.dispatched\n  #14 message.created\n  #15 message.committed\n  #16 run.completed"}, {"id": "c3", "tab": "Case 3 · Steer 插话与 Stop", "title": "Case 3 · 运行中插话 Steer（next_turn）+ 在途模型流式 Stop 优雅取消", "goal": "验证高并发控制流：Run 正在流式输出 Turn 1 时用户插话（delivery=next_turn）不中断当前 Run 而在 Turn 2 自动生效；随后在 Turn 2 已 dispatched 流式中点击 Stop，验证在途外部作业的保护与干净取消。", "judgePoints": ["Steer 语义完全保留：插话绑定同一 runId（steerSameRun=true），Turn 1 正常收尾后 Turn 2 的 prompt 自动注入 \"请补充风险点\"，不会误开第二个 Run。", "Stop 保护在途 dispatched 作业：Stop 前 SQLite 中第 2 个 model 作业为 dispatched + effect_claims(worker=model-worker)；收到 :stop 后 Run 先入 RunCancelling，通过 ctx 取消外部流式请求，再收敛为 cancelled（endReason=user_stop）并清理 claim。", "并发写入显著更轻：到 Stop 前新架构仅 7 次提交（旧 17 次），完结总提交 10 次 vs 旧 21 次（−52%），不再额外创建 run.cancel 异步 Effect。"], "metrics": [["Steer 绑定同一 Run", "True", "True", "一致"], ["Turn 2 吸收 Steer", "True", "True", "一致"], ["Steer 202 回执延迟", "29.14 ms", "17.08 ms", "−41%"], ["Stop 前 SQLite 提交", "17 次", "7 次", "−59%"], ["Stop 后终态提交", "21 次", "10 次", "−52%"], ["终态 status / endReason", "cancelled / user_stop", "cancelled / user_stop", "完全一致"]], "oldSteps": [["1. Turn 1 流式输出中", "已历经 9 条 inbox（含 2 条 model.timing）"], ["2. 插入 Steer (next_turn)", "走 input.prepare → submitInput → input.finishCompleted（29.14 ms）"], ["3. Turn 1 收尾切入 Turn 2", "context.prepared → model.dispatch → model.timing ×2（revision 已达 17）"], ["4. 收到 POST :stop", "发 stopThread inbox + 新建 run.cancel Effect"], ["5. 异步取消与回写", "inbox 再经 model.completed → run.cancelled → files.settled"], ["6. 终态落盘", "共 21 次提交、21 条 inbox、8 个 effects、14 种 records"]], "newSteps": [["1. Turn 1 流式输出中", "仅 4 次提交，model-worker 持有 Turn 1 流"], ["2. 插入 Steer (next_turn)", "Engine.Do(SubmitInput) 单事务挂入 run.PendingSteer（17.08 ms）"], ["3. Turn 1 收尾吸收 Steer 进 Turn 2", "applyModelCompleted 消费 PendingSteer 直接开启 Turn 2（revision=7）"], ["4. 收到 POST :stop（Turn 2 已 dispatched）", "hasDispatchedExternalJob=true → 置 RunCancelling，保留 JobDispatched"], ["5. JobRunner 取消外部流式 ctx", "CancelRun 取消 HTTP 流并提交 ModelCompleted(Cancelled=true)"], ["6. 收敛为 run.cancelled", "释放 claim、置 model=cancelled、files_settle；总计仅 10 次提交"]], "oldLog": "=== 行为校验（cb5fc22 旧架构）===\nsteerSameRun=True  steerMs=29.14ms  turn2HadSteer=True\n终态 Run: status=cancelled  endReason=user_stop\n\n=== Stop 前瞬间 SQLite（revision=17，Turn 2 在途）===\neffects:\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - input.finish                 [completed]\n  - context.prepare              [completed]\n  - model.generate               [dispatched]\n\n=== Stop 收敛后 SQLite（revision=21，inbox=21 条）===\nrecords (14 种 / 21 行):\n  message:3, engine_model_timing:2, engine_request:2, input:2\n  input_preparation:2, turn:2, conversation:1, engine_file_binding:1\n  engine_file_settlement:1, engine_history:1, engine_usage:1, message_listing:1\n  run:1, thread:1\ninbox 全序列 (21 条):\n  01. createThread\n  02. input.prepare\n  03. submitInput\n  04. input.finishCompleted\n  05. files.prepared\n  06. context.prepared\n  07. model.dispatch\n  08. model.timing\n  09. model.timing\n  10. input.prepare\n  11. submitInput\n  12. model.completed\n  13. input.finishCompleted\n  14. context.prepared\n  15. model.dispatch\n  16. model.timing\n  17. model.timing\n  18. stopThread\n  19. model.completed\n  20. run.cancelled\n  21. files.settled\neffects (8 个):\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - input.finish                 [completed]\n  - context.prepare              [completed]\n  - model.generate               [completed]\n  - run.cancel                   [completed]\n  - files.settle                 [completed]", "newLog": "=== 行为校验（ce589a7 方案 B2 新架构）===\nsteerSameRun=True  steerMs=17.08ms  turn2HadSteer=True\nstopStatus=paused_by_user  终态 Run: status=cancelled  endReason=user_stop\n\n=== Stop 前瞬间 SQLite（revision=7，Turn 2 在途）===\neffects:\n  - model                        [completed]\n  - model                        [dispatched]\neffect_claims (活跃认领):\n  - job_2dce15c1a8db  worker=model-worker  epoch=14c8a619932c...\n\n=== Stop 收敛后 SQLite（revision=10，inbox=0 条）===\nrecords (2 种 / 4 行):\n  message:3, thread_state:1\neffects (3 个):\n  - model                        [completed]\n  - model                        [cancelled]\n  - files_settle                 [completed]\neffect_claims:\n  (空：所有非 unknown 作业已释放认领)\n公开事件 (14 条):\n  #2 thread.created\n  #3 input.accepted\n  #4 message.created\n  #5 run.started\n  #6 turn.requested\n  #7 model.dispatched\n  #8 input.accepted\n  #9 message.created\n  #10 message.created\n  #11 message.committed\n  #12 turn.requested\n  #13 model.dispatched\n  #14 thread.status_changed\n  #15 run.cancelled"}, {"id": "c4", "tab": "Case 4 · SIGKILL 崩溃与 unknown", "title": "Case 4 · 外部 MCP 工具执行中途 SIGKILL 崩溃恢复与 unknown 零重放", "goal": "验证本仓库最高优先级的可靠性红线：未确认外部副作用在进程硬杀重启后必须记为 unknown、严禁自动重放，且经人工核验（:verify）与恢复（:resume）后原线程可安全续聊。", "judgePoints": ["最核心铁证：Mock MCP 收到的 tools/call 次数在 SIGKILL 前 = 1、同库重启恢复后 = 1、人工核验并续聊完成后依然严格 = 1（零自动重放）！", "写前持久化顺序严格成立：SIGKILL 瞬间 SQLite 中 effects.state='dispatched' 且 effect_claims 已记录原 process_epoch；重启后该 claim 永不清空，effect 状态由 dispatched 原子转入 unknown。", "恢复路径大幅精简且更透明：旧架构需 3 次 barrier/recover 提交（revision 12→15），新架构 Engine.Recover() 仅需 1 次短事务 CmdRecoverUnknown（revision 6→7），并直出 #9 execution.unknown → #10 run.failed。"], "metrics": [["MCP 调用次数（杀前/恢复后/续聊后）", "1 / 1 / 1", "1 / 1 / 1", "零重放铁证"], ["重启后 Run / Execution 状态", "failed / unknown", "failed / unknown", "100% 一致"], ["人工核验 + resume 后续聊", "恢复续跑成功", "恢复续跑成功", "原线程可续"], ["SIGKILL 前 SQLite 提交", "12 次", "6 次", "−50%"], ["恢复阶段新增提交次数", "3 次 (barrier×2+recover)", "1 次 (CmdRecoverUnknown)", "1 次原子收敛"], ["恢复后 effect_claims 保留", "保留原 epoch 不清空", "保留原 epoch 不清空", "红线守住"]], "oldSteps": [["1. 派发外部 MCP 调用前", "写 effects(tool.execute='dispatched') + effect_claims(epoch=E1)"], ["2. Mock MCP 收到第 1 次调用并阻塞", "外部系统可能已产生副作用，进程此时遭遇 SIGKILL"], ["3. 新进程启动（epoch=E2）", "向每条路由发 runtime.recoveryBarrier → engine.barrier → engine.recover"], ["4. 标记 unknown 并终结 Run", "revision 12 → 15（3 次提交），tool.execute='unknown'，原 claim 保留"], ["5. 人工 :verify + :resume", "记录核验结论并解除暂停"], ["6. 同线程发起新对话", "新 Run 正常完成；Mock MCP 总调用次数严格保持 1"]], "newSteps": [["1. 先落盘 dispatched 再出网", "runner.go:467 先 Engine.Do(CmdToolDispatched) 写 dispatched + epoch=E1"], ["2. Mock MCP 收到第 1 次调用并阻塞", "此时 SIGKILL 杀死进程，SQLite 仅 revision=6（0 条 inbox）"], ["3. 新进程启动 Engine.Recover()", "MigrateAllLegacyV8 后 ListOpenJobs 扫出 dispatched && !Replayable"], ["4. 单事务 CmdRecoverUnknown", "revision 6 → 7（+1）：effect='unknown'、Run='failed'、保留原 claim"], ["5. 发出精准恢复事件", "#9 execution.unknown → #10 run.failed → #11 thread.status_changed"], ["6. 人工 :verify + :resume + 续聊", "原线程新 Run 正常完成，Mock MCP 总调用次数全程严格为 1"]], "oldLog": "=== 防重放铁证（cb5fc22 旧架构）===\nMCP tools/call 计数 : SIGKILL 前=1  ->  重启恢复后=1  ->  verify+resume+续聊后=1\n恢复后状态          : Run=failed  Execution=unknown  续聊回复=\"恢复续跑成功\"\n\n=== SIGKILL 前瞬间 SQLite（revision=12）===\neffects:\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - tool.prepare                 [completed]\n  - tool.execute                 [dispatched]\neffect_claims (含 tool.execute 在途认领):\n  - eff_9af8c0e428be  worker=engine:6e5d668f79ce5aad2f7a3c2a4f3f564c:4  epoch=6e5d668f79ce...\n  - eff_ce8592f105a7  worker=engine:6e5d668f79ce5aad2f7a3c2a4f3f564c:5  epoch=6e5d668f79ce...\n\n=== 重启恢复后 SQLite（revision=15，+3 次提交）===\n新增 inbox: runtime.recoveryBarrier -> engine.barrier -> engine.recover\neffects (末尾转 unknown):\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - tool.prepare                 [completed]\n  - tool.execute                 [unknown]\n公开事件:\n  #2 thread.created\n  #3 input.accepted\n  #4 run.started\n  #5 thread.status_changed\n  #6 message.committed\n  #7 thread.status_changed\n  #8 message.committed\n  #9 message.committed\n  #10 thread.status_changed\n  #11 run.failed", "newLog": "=== 防重放铁证（ce589a7 方案 B2 新架构）===\nMCP tools/call 计数 : SIGKILL 前=1  ->  重启恢复后=1  ->  verify+resume+续聊后=1\n恢复后状态          : Run=failed  Execution=unknown  续聊回复=\"恢复续跑成功\"\n\n=== SIGKILL 前瞬间 SQLite（revision=6，inbox=0）===\neffects:\n  - model                        [completed]\n  - tool                         [completed]\n  - tool                         [dispatched]\neffect_claims (唯一在途认领，先于 MCP 调用落盘):\n  - job_8ea03303ea73  worker=tool-worker  epoch=64fd1c23aa55...\n\n=== 重启恢复后 SQLite（revision=7，仅 +1 次提交）===\neffects (dispatched -> unknown):\n  - model                        [completed]\n  - tool                         [completed]\n  - tool                         [unknown]\neffect_claims (SAFETY: 原 epoch 认领保留不清空):\n  - job_8ea03303ea73  worker=tool-worker  epoch=64fd1c23aa55...\n公开事件:\n  #2 thread.created\n  #3 input.accepted\n  #4 message.created\n  #5 run.started\n  #6 turn.requested\n  #7 model.dispatched\n  #8 tool.started\n  #9 execution.unknown\n  #10 run.failed\n  #11 thread.status_changed"}, {"id": "c5", "tab": "Case 5 · 隔离越权、委派与 Trace", "title": "Case 5 · ThreadScope 越权工具拦截 + subagent_start 子委派 + Run Trace", "goal": "验证 Bot / Plugin 核心高级能力：1) 无工作区隔离线程模型仅可见白名单 MCP 工具，强行伪造 bash 调用必须在执行前硬拦截；2) 主 Agent 同步委派子 Agent（reviewer@1）回流父 Run，并完整输出 Run Trace。", "judgePoints": ["越权工具硬拦截（Thermos P0 重点核验）：隔离线程模型仅看到 [\"mcp__demo__ping\"]，强行调用 bash 时被 thread.CheckToolAllowed 直接返回 PERMISSION_DENIED，绝不触达 Shell 执行器，随后调用白名单 MCP 正常完成。", "委派状态收敛更干净：父 Run 委派 reviewer@1 完成并汇总；新架构将 deliveryState 明确推进至 \"processed\"（旧架构为 null），彻底消除 Thread 卡在 running 的隐患。", "Run Trace 完整且零冗余查询包：删除 2,063 行 query/observation + 82 行 observationcache 后，由 internal/views/trace.go 直接从 thread_state 投影，2 次 model_attempt（37/11 token）、tool_invocation 与 delegation 事实完整无缺。"], "metrics": [["隔离线程可见工具", "['mcp__demo__ping']", "['mcp__demo__ping']", "严格白名单"], ["模型强调 bash 拦截", "PERMISSION_DENIED", "PERMISSION_DENIED", "执行前硬拒"], ["委派状态 / deliveryState", "completed / None", "completed / processed", "新架构明确收敛"], ["RunTrace model_attempt", "2 次 (37/11 tok)", "2 次 (37/11 tok)", "Token/时序全保"], ["委派线程 SQLite 提交", "20 次 (+ctrl 7)", "11 次 (+ctrl 0)", "提交 −45%"], ["委派 records 碎片 / inbox", "18 种 37 行 / 20 inbox", "2 种 7 行 / 0 inbox", "行数 −81%"]], "oldSteps": [["1. 隔离线程工具暴露与拦截", "分散在 execution/context 与 decision/tool_admission 中校验"], ["2. 委派启动需预留 Effect", "先发 delegation.reserve Effect + delegation.foregroundTimeout Effect"], ["3. 子会话在同路由跑 20 条 inbox", "全库共产生 49 条 inbox，@runtime-control 被更新 7 次"], ["4. 产生 37 行分散 records", "18 种 RecordKind（含 2 conversation、2 run、3 turn、delegation_report 等）"], ["5. 事后通过 query/observation 拼 Trace", "全表扫描多类 record + observationcache 拼出 RunTrace"]], "newSteps": [["1. 统一组装 + 单点硬鉴权", "ctxbuild.assembleTools 过滤白名单；thread.CheckToolAllowed 五重校验拦 bash"], ["2. 单事务创建子会话与子 Run", "applyStartDelegation 在 State 内建子 Conversation/Run 并派 model Job"], ["3. 子 Run 完成即时回流父 Run", "notifyParentDelegation + settle 推进 deliveryState=processed"], ["4. 仅 7 行 records（0 条 inbox）", "thread_state:1 + message:6，共 11 次提交、5 effects（无 reserve 胶水）"], ["5. internal/views/trace.go 直出 Trace", "直读 State.ModelAttempts/Executions/Delegations，零扫描与缓存层"]], "oldLog": "=== Part A: ThreadScope 隔离实测（cb5fc22 旧架构）===\n模型可见 prompt.tools : ['mcp__demo__ping']\n模型强行调用 bash 拦截 : PERMISSION_DENIED: tool is outside Run.EnabledTools: bash\n随后调用白名单 MCP     : 隔离工具调用完成\n\n=== Part B: subagent_start 委派与 Run Trace ===\n委派状态 : status=completed  deliveryState=None  父回复=\"父任务汇总完成\"\nTrace 事实类型 : ['run', 'tool_invocation', 'thread', 'model_attempt', 'report', 'delegation', 'model_attempt']\nmodel_attempt  : [{'status': 'complete', 'inTok': 37, 'outTok': 11}, {'status': 'complete', 'inTok': 37, 'outTok': 11}]\n\n=== 委派线程 SQLite（revision=20，@runtime-control rev=7）===\nrecords (18 种 / 37 行):\n  message:7, engine_history:3, engine_model_timing:3, engine_request:3\n  engine_usage:3, turn:3, conversation:2, message_listing:2\n  run:2, delegation:1, delegation_report:1, engine_file_binding:1\n  engine_file_settlement:1, engine_tool:1, input:1, input_preparation:1\n  thread:1, tool_admission:1\ninbox (20 条本线程，全库 49 条):\n  01. createThread\n  02. input.prepare\n  03. submitInput\n  04. input.finishCompleted\n  05. files.prepared\n  06. context.prepared\n  07. model.dispatch\n  08. model.timing\n  09. model.completed\n  10. delegation.start\n  11. engine.effectCompleted\n  12. context.prepared\n  13. model.dispatch\n  14. model.timing\n  15. model.completed\n  16. context.prepared\n  17. model.dispatch\n  18. model.timing\n  19. model.completed\n  20. files.settled\neffects (10 个):\n  - context.prepare              [completed]\n  - input.finish                 [completed]\n  - model.generate               [completed]\n  - delegation.reserve           [completed]\n  - delegation.foregroundTimeout [completed]\n  - context.prepare              [completed]\n  - model.generate               [completed]\n  - context.prepare              [completed]\n  - model.generate               [completed]\n  - files.settle                 [completed]", "newLog": "=== Part A: ThreadScope 隔离实测（ce589a7 方案 B2 新架构）===\n模型可见 prompt.tools : ['mcp__demo__ping']\n模型强行调用 bash 拦截 : PERMISSION_DENIED: tool is outside thread scope: bash\n随后调用白名单 MCP     : 隔离工具调用完成\n\n=== Part B: subagent_start 委派与 Run Trace ===\n委派状态 : status=completed  deliveryState=processed  父回复=\"父任务汇总完成\"\nTrace 事实类型 : ['run', 'model_attempt', 'tool_invocation', 'model_attempt', 'delegation']\nmodel_attempt  : [{'status': 'complete', 'inTok': 37, 'outTok': 11}, {'status': 'complete', 'inTok': 37, 'outTok': 11}]\n\n=== 委派线程 SQLite（revision=11，@runtime-control rev=0）===\nrecords (2 种 / 7 行):\n  message:6, thread_state:1\ninbox (0 条):\n  (0 条：方案 B2 已彻底消除 Actor inbox 队列)\neffects (5 个):\n  - model                        [completed]\n  - tool                         [completed]\n  - model                        [completed]\n  - model                        [completed]\n  - files_settle                 [completed]\n公开事件 (18 条):\n  #18 thread.created\n  #19 input.accepted\n  #20 message.created\n  #21 run.started\n  #22 turn.requested\n  #23 model.dispatched\n  #24 run.started\n  #25 turn.requested\n  #26 model.dispatched\n  #27 message.created\n  #28 message.committed\n  #29 run.completed\n  #30 tool.completed\n  #31 turn.requested\n  #32 model.dispatched\n  #33 message.created\n  #34 message.committed\n  #35 run.completed"}];
+
+  const SUMMARY = [
+    ['Case 1 · 流式对话 + 幂等', '12 (+3 ctrl)', '6 (+0 ctrl)', '12 条', '0 条', '14 种 (15行)', '2 种 (3行)', '409/WS 流式完全等价，重试快 9.6×'],
+    ['Case 2 · 权限审批 + Diff', '19 (+3 ctrl)', '12 (+0 ctrl)', '19 条', '0 条', '18 种 (27行)', '2 种 (5行)', '未审批零写入，前后快照还原 100% 一致'],
+    ['Case 3 · Steer + Stop', '21 (+3 ctrl)', '10 (+0 ctrl)', '21 条', '0 条', '14 种 (21行)', '2 种 (4行)', '同 Run 吸收插话，Stop 保护在途 dispatched'],
+    ['Case 4 · SIGKILL 恢复', '12 → 15 (+3)', '6 → 7 (+1)', '15 条', '0 条', '16 种 (18行)', '2 种 (3行)', 'MCP 总调用 1→1→1 零重放，原 claim 保留'],
+    ['Case 5 · 隔离 + 委派 + Trace', '20 (+7 ctrl)', '11 (+0 ctrl)', '20 (全库49)', '0 条', '18 种 (37行)', '2 种 (7行)', 'bash 执行前硬拒，deliveryState=processed'],
+  ];
+
+  function esc(s) {
+    return String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  }
+
+  function buildFlowSvg(c) {
+    const rows = Math.max(c.oldSteps.length, c.newSteps.length);
+    const stepH = 54, gap = 14, topY = 38;
+    const h = topY + rows * stepH + (rows - 1) * gap + 18;
+    const leftX = 14, rightX = 474, boxW = 432;
+    let parts = [
+      `<defs><marker id="fa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 2 L 8 5 L 1 8 z" fill="var(--muted-foreground,#64748b)"/></marker></defs>`,
+      `<text x="${leftX}" y="22" font-size="13" font-weight="700" fill="var(--warning,#b45309)">旧架构 cb5fc22（Actor + inbox + LoadSnapshot）</text>`,
+      `<text x="${rightX}" y="22" font-size="13" font-weight="700" fill="var(--success,#059669)">新架构 ce589a7（方案 B2 · 类型化 Thread Loop）</text>`,
+    ];
+    for (let i = 0; i < c.oldSteps.length; i++) {
+      const y = topY + i * (stepH + gap);
+      const [t, d] = c.oldSteps[i];
+      parts.push(`<rect x="${leftX}" y="${y}" width="${boxW}" height="${stepH}" rx="8" fill="var(--warning-surface,rgba(217,119,6,0.10))" stroke="var(--warning,#d97706)" stroke-width="1.3"/>`);
+      parts.push(`<text x="${leftX+12}" y="${y+20}" font-size="12" font-weight="700" fill="var(--warning,#b45309)">${esc(t)}</text>`);
+      parts.push(`<text x="${leftX+12}" y="${y+39}" font-size="10.8" fill="var(--muted-foreground,#475569)">${esc(d)}</text>`);
+      if (i < c.oldSteps.length - 1) {
+        parts.push(`<line x1="${leftX+boxW/2}" y1="${y+stepH+1}" x2="${leftX+boxW/2}" y2="${y+stepH+gap-2}" stroke="var(--muted-foreground,#64748b)" stroke-width="1.4" marker-end="url(#fa)"/>`);
+      }
+    }
+    for (let i = 0; i < c.newSteps.length; i++) {
+      const y = topY + i * (stepH + gap);
+      const [t, d] = c.newSteps[i];
+      parts.push(`<rect x="${rightX}" y="${y}" width="${boxW}" height="${stepH}" rx="8" fill="rgba(16,185,129,0.11)" stroke="var(--success,#059669)" stroke-width="1.3"/>`);
+      parts.push(`<text x="${rightX+12}" y="${y+20}" font-size="12" font-weight="700" fill="var(--success,#059669)">${esc(t)}</text>`);
+      parts.push(`<text x="${rightX+12}" y="${y+39}" font-size="10.8" fill="var(--muted-foreground,#475569)">${esc(d)}</text>`);
+      if (i < c.newSteps.length - 1) {
+        parts.push(`<line x1="${rightX+boxW/2}" y1="${y+stepH+1}" x2="${rightX+boxW/2}" y2="${y+stepH+gap-2}" stroke="var(--muted-foreground,#64748b)" stroke-width="1.4" marker-end="url(#fa)"/>`);
+      }
+    }
+    // Center comparison arrows on key rows
+    const midY = topY + Math.floor(rows / 2) * (stepH + gap) + stepH / 2;
+    parts.push(`<line x1="${leftX+boxW+4}" y1="${midY}" x2="${rightX-5}" y2="${midY}" stroke="var(--success,#059669)" stroke-width="2" marker-end="url(#fa)"/>`);
+    return `<svg viewBox="0 0 920 ${h}" width="920" height="${h}" role="img" aria-label="${esc(c.title)} 流程图">${parts.join('')}</svg>`;
+  }
+
+  const tabsEl = document.getElementById('caseTabs');
+  const hostEl = document.getElementById('caseHost');
+
+  const allTabs = [
+    ...CASES.map(c => ({ id: c.id, label: c.tab })),
+    { id: 'summary', label: '5 场景全局对照表' },
+  ];
+  tabsEl.innerHTML = allTabs.map((t, i) =>
+    `<button class="cf-tab ${i === 0 ? 'active' : ''}" type="button" data-id="${t.id}">${t.label}</button>`
+  ).join('');
+
+  function renderCase(id) {
+    if (id === 'summary') {
+      hostEl.innerHTML = `
+        <section class="card">
+          <div class="card-head">
+            <h2>5 大常用 Case 双版本真机实跑全局对照（cb5fc22 旧架构 vs ce589a7 方案 B2）</h2>
+            <span class="sub">使用同一套黑盒客户端与 Mock 模型/MCP，分别启动真实编译的 runtime-old (46MB) 与 runtime-new (40MB) 直接采样 SQLite 与事件流</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>常用场景</th>
+                  <th class="num">旧提交数 (rev)</th>
+                  <th class="num">新提交数 (rev)</th>
+                  <th class="num">旧 inbox</th>
+                  <th class="num">新 inbox</th>
+                  <th class="num">旧 records 碎片</th>
+                  <th class="num">新 records</th>
+                  <th>正确性核心结论</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${SUMMARY.map(r => `<tr>
+                  <td><b>${esc(r[0])}</b></td>
+                  <td class="num">${esc(r[1])}</td>
+                  <td class="num good">${esc(r[2])}</td>
+                  <td class="num">${esc(r[3])}</td>
+                  <td class="num good">${esc(r[4])}</td>
+                  <td class="num">${esc(r[5])}</td>
+                  <td class="num good">${esc(r[6])}</td>
+                  <td>${esc(r[7])}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </section>`;
+      return;
+    }
+    const c = CASES.find(x => x.id === id) || CASES[0];
+    hostEl.innerHTML = `
+      <section class="card">
+        <div class="card-head">
+          <h2>${esc(c.title)}</h2>
+          <span class="sub">先看「正确性判断点」，再对照下方新旧流程图与真实落库日志</span>
+        </div>
+        <div class="goal-box"><b>场景与验证目的：</b>${esc(c.goal)}</div>
+        <div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:4px;color:var(--primary,#0f766e)">审阅正确性的 3 个关键判断点：</div>
+          <ul class="judge-list">${c.judgePoints.map(p => `<li>${esc(p)}</li>`).join('')}</ul>
+        </div>
+        <div class="metric-grid">
+          ${c.metrics.map(([lbl, ov, nv, tag]) => `
+            <div class="m-tile">
+              <span class="m-label">${esc(lbl)}</span>
+              <div class="m-vals"><span class="m-old">${esc(ov)}</span><span>→</span><span class="m-new">${esc(nv)}</span></div>
+              <span class="m-tag">${esc(tag)}</span>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>核心执行流程图对比（旧 7 层 Actor/KV vs 新 4 层类型化 Thread Loop）</h2>
+          <span class="sub">左橙=旧架构真实执行路径（含 inbox 与全量 LoadSnapshot） · 右绿=新架构真实执行路径</span>
+        </div>
+        <div class="svg-box">${buildFlowSvg(c)}</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>双版本同机实跑关键日志 &amp; SQLite 现场快照（逐字原始输出）</h2>
+          <span class="sub">直接抓取自真实二进制运行期 HTTP、WebSocket 与 go-runtime.sqlite 物理表</span>
+        </div>
+        <div class="log-split">
+          <div class="log-col">
+            <div class="log-head"><span class="tag-old">旧架构 cb5fc22 实测输出</span></div>
+            <pre class="log-pre">${esc(c.oldLog)}</pre>
+          </div>
+          <div class="log-col">
+            <div class="log-head"><span class="tag-new">新架构 ce589a7（方案 B2）实测输出</span></div>
+            <pre class="log-pre">${esc(c.newLog)}</pre>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  tabsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('.cf-tab');
+    if (!btn) return;
+    tabsEl.querySelectorAll('.cf-tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderCase(btn.dataset.id);
+  });
+  renderCase(CASES[0].id);
+})();
+</script>
+<script>
+  document.getElementById('themeToggleBtn')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', cur);
+    localStorage.setItem('mg-theme', cur);
+  });
+</script>
+</body>
+</html>
